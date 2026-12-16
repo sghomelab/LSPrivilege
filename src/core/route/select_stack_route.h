@@ -12,7 +12,10 @@
 #include <array>
 
 /* Shared with common.h; repeated behind a guard so this header stays
- * host-safe for the fixed tests. */
+ * host-safe for the fixed tests. 320 keeps the fd_set bitmaps on the kernel
+ * stack (6*FDS_BYTES(320)=240 <= SELECT_STACK_ALLOC): the deposit window then
+ * starts exactly at the dead WAIT_REQUEUE_PI rt_waiter (both frames' bottoms
+ * align at S-0x210 on this kernel - the extractor's shift=-2 wire value). */
 #ifndef PSELECT_ROUTE_NFDS
 #define PSELECT_ROUTE_NFDS 320
 #endif

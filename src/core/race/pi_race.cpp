@@ -17,6 +17,7 @@ bool ghostlock::race::PiRace::reset(
     waiter_ready.store(0, std::memory_order_relaxed);
     waiter_waiting.store(0, std::memory_order_relaxed);
     owner_started.store(0, std::memory_order_relaxed);
+    requeue_done.store(0, std::memory_order_relaxed);
     owner_chain_done.store(0, std::memory_order_relaxed);
     owner_stop.store(0, std::memory_order_relaxed);
     route_done.store(0, std::memory_order_relaxed);

@@ -114,18 +114,23 @@
         __android_log_print(ANDROID_LOG_INFO, "google_poc_app", "[+] " fmt, ##__VA_ARGS__); \
     } while (0)
 #else
+namespace ghostlock::support {
+    /* printf() writes to fd 1, which the select route replaces with a route
+     * descriptor; gl_log mirrors every line to a high fd that survives it. */
+    void gl_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+}
 #define pr_error(fmt, ...) do { \
-        printf(COLOR_RED "[!] " COLOR_DEFAULT fmt, ##__VA_ARGS__); \
+        ghostlock::support::gl_log(COLOR_RED "[!] " COLOR_DEFAULT fmt, ##__VA_ARGS__); \
         exit(-1); \
     } while (0)
 #define pr_warning(fmt, ...) do { \
-        printf(COLOR_RED "[-] " COLOR_DEFAULT fmt, ##__VA_ARGS__); \
+        ghostlock::support::gl_log(COLOR_RED "[-] " COLOR_DEFAULT fmt, ##__VA_ARGS__); \
     } while (0)
 #define pr_info(fmt, ...) do { \
-        printf(COLOR_YELLOW "[*] " COLOR_DEFAULT fmt, ##__VA_ARGS__); \
+        ghostlock::support::gl_log(COLOR_YELLOW "[*] " COLOR_DEFAULT fmt, ##__VA_ARGS__); \
     } while (0)
 #define pr_success(fmt, ...) do { \
-        printf(COLOR_GREEN "[+] " COLOR_DEFAULT fmt, ##__VA_ARGS__); \
+        ghostlock::support::gl_log(COLOR_GREEN "[+] " COLOR_DEFAULT fmt, ##__VA_ARGS__); \
     } while (0)
 #endif
 #endif

