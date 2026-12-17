@@ -165,11 +165,9 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                                 if (exitCode >= 128) "signaled:${exitCode - 128}"
                                 else "exited:$exitCode"
                             java.io.FileOutputStream(nativeLog, true).use { out ->
-                                out.write(
-                                    "PROC_EXIT pid=${runCatching { process.pid() }.getOrDefault(-1L)} " +
-                                        "status=$status duration_ms=$durationMs\n"
-                                        .toByteArray(Charsets.UTF_8),
-                                )
+                                val line = "PROC_EXIT pid=${runCatching { process.pid() }.getOrDefault(-1L)} " +
+                                    "status=$status duration_ms=$durationMs\n"
+                                out.write(line.toByteArray(Charsets.UTF_8))
                                 out.flush()
                                 out.fd.sync()
                             }
