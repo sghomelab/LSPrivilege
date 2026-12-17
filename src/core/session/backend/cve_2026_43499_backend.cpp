@@ -22,6 +22,7 @@
 #include "route/route_policy.hpp"
 #include "session/handoff_probe.hpp"
 #include "session/victim_process.hpp"
+#include "support/trial_log.hpp"
 #include "support/decls.hpp"
 #include "support/fatal_error.hpp"
 #include "support/run_state.hpp"
@@ -74,12 +75,29 @@ namespace ghostlock::session::backend {
 
             const auto request = memory::WriteRequest::make(target, static_cast<memory::WriteMode>(mode), leaf != 0);
 
+            /* pass6.2: stage banners (owner addendum item 1). */
+            auto stage_end = [](const char *stage_name, const char *outcome) {
+                char stage_tag[96];
+                snprintf(stage_tag, sizeof(stage_tag), "%s.end.%s", stage_name,
+                         outcome);
+                support::trial_stage(stage_tag);
+            };
+
             for (uint32_t attempt = 1; attempt <= attempts; attempt++) {
                 pr_info("%s attempt %u/%u\n", stage, attempt, attempts);
+                /* pass6.2: stage banners (owner addendum item 1) - the last
+                 * STAGE line of a crashed trial localizes the death point. */
+                {
+                    char stage_tag[96];
+                    snprintf(stage_tag, sizeof(stage_tag), "%s.attempt%u.begin",
+                             stage, attempt);
+                    support::trial_stage(stage_tag);
+                }
 
                 /* the previous attempt's write can land after its verify read; check
                  * before paying for another heap spray */
                 if (attempt > 1 && verify(context)) {
+                    stage_end(stage, "verified_early");
                     return true;
                 }
                 if (attempt == 1) {
@@ -96,14 +114,24 @@ namespace ghostlock::session::backend {
                     continue;
                 }
                 if (static_cast<memory::WriteMode>(mode) == memory::WriteMode::Credential) {
-                    if (!M::w2_fast_repair_activate(session)) return false;
+                    if (!M::w2_fast_repair_activate(session)) {
+                        stage_end(stage, "fast_repair_failed");
+                        return false;
+                    }
                 }
                 if (settle_usec) usleep(settle_usec);
-                if (verify(context)) return true;
+                if (verify(context)) {
+                    stage_end(stage, "verified");
+                    return true;
+                }
                 usleep(50000);
             }
             /* the last write can land after its verify read */
-            return verify(context) != 0;
+            {
+                const bool done = verify(context) != 0;
+                stage_end(stage, done ? "verified_late" : "exhausted");
+                return done;
+            }
         }
 
         /* W3 chain retry: park the previous rooted child on its command pipe so the

@@ -11,6 +11,7 @@
 #include "route/route_controller.h"
 #include "route/route_policy.hpp"
 #include "session/exploit_session.hpp"
+#include "support/trial_log.hpp"
 
 using namespace ghostlock;
 
@@ -45,6 +46,11 @@ namespace ghostlock::race {
         support::disable_rseq_for_thread();
         int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
         race->waiter_tid.store(tid);
+        /* pass6.2 (owner addendum item 6): thread lifecycle events with TID +
+         * CPU; futex word snapshots around every lifecycle point. */
+        support::trial_thread_event("waiter", "start");
+        support::trial_futex_snap("waiter_start", &race->wait_futex,
+                                  &race->target_futex, &race->chain_futex);
         if (support::futex_op(&race->chain_futex, FUTEX_LOCK_PI, 0, nullptr, nullptr, 0) != 0)
             pr_error("waiter lock chain errno=%d\n", errno);
         race->waiter_ready.store(1);
@@ -68,9 +74,18 @@ namespace ghostlock::race {
                 timeout.tv_nsec -= 1000000000L;
             }
         }
+        /* pass6.2: park/woke events + word snapshots. The park event and the
+         * snapshot land before waiter_waiting.store(1): no durable I/O may
+         * fall inside the arm -> futex-entry window (the requeue race). */
+        support::trial_futex_snap("waiter_before_park", &race->wait_futex,
+                                  &race->target_futex, &race->chain_futex);
+        support::trial_thread_event("waiter", "park");
         race->waiter_waiting.store(1);
         support::futex_op(&race->wait_futex, FUTEX_WAIT_REQUEUE_PI, 0, &timeout,
                           &race->target_futex, 0);
+        support::trial_thread_event("waiter", "woke");
+        support::trial_futex_snap("waiter_after_park", &race->wait_futex,
+                                  &race->target_futex, &race->chain_futex);
         route::RouteController controller;
         controller.init(race, &session::g_exploit_session.profile);
         race->route_status = controller.execute(request);
@@ -93,12 +108,16 @@ namespace ghostlock::race {
         support::futex_op(&race->chain_futex, FUTEX_UNLOCK_PI, 0, nullptr, nullptr, 0);
         while (!race->owner_chain_done.load())
             usleep(session::g_exploit_session.profile.race_state_poll_interval_us());
+        support::trial_thread_event("waiter", "exit");
         return nullptr;
     }
 
     void *owner_thread(void *arg) {
         auto *race = static_cast<PiRace *>(arg);
         support::disable_rseq_for_thread();
+        support::trial_thread_event("owner", "start");
+        support::trial_futex_snap("owner_start", &race->wait_futex,
+                                  &race->target_futex, &race->chain_futex);
         long lock_target = support::futex_op(
             &race->target_futex, FUTEX_LOCK_PI, 0, nullptr, nullptr, 0);
         if (lock_target != 0) pr_error("owner lock target errno=%d\n", errno);
@@ -120,6 +139,11 @@ namespace ghostlock::race {
          * which the trigger walk needs. */
         support::futex_op(&race->chain_futex, FUTEX_LOCK_PI, 0, nullptr, nullptr, 0);
         race->owner_chain_done.store(1);
+        /* pass6.2: after the chain lock is held (the store->lock window above
+         * stays free of durable I/O - the requeue precondition). */
+        support::trial_thread_event("owner", "chain_acquired");
+        support::trial_futex_snap("owner_chain_acquired", &race->wait_futex,
+                                  &race->target_futex, &race->chain_futex);
         while (!race->owner_stop.load()) sleep(1);
         if (lock_target == 0 && !getenv("GL_KEEP_LOCK"))
             support::futex_op(&race->target_futex, FUTEX_UNLOCK_PI, 0, nullptr, nullptr, 0);
@@ -136,6 +160,9 @@ namespace ghostlock::race {
                                                0, nullptr, nullptr, 0);
         pr_info("owner chain_futex release ret=%ld errno=%d\n", chain_release,
                 errno);
+        support::trial_thread_event("owner", "exit");
+        support::trial_futex_snap("owner_exit", &race->wait_futex,
+                                  &race->target_futex, &race->chain_futex);
         return nullptr;
     }
 
@@ -182,6 +209,9 @@ namespace ghostlock::race {
         consumer_cpu_mask_string(allowed, mask, sizeof(mask));
         pr_info("consumer thread running on cpu=%d (pinned=%d allowed=%s)\n",
                 sched_getcpu(), pin_cpu, mask);
+        /* pass6.2: lifecycle event (the pin confirmation above already carries
+         * the CPU; the event carries the TID). */
+        support::trial_thread_event("consumer", "start");
         int32_t seen = 0;
         while (!race->consumer_stop.load()) {
             int32_t seq = race->consumer_go.load();
@@ -245,6 +275,7 @@ namespace ghostlock::race {
                 }
             }
         }
+        support::trial_thread_event("consumer", "exit");
         return nullptr;
     }
 
@@ -273,12 +304,20 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
     usleep(fast_repair.load()
                ? 5000
                : session::g_exploit_session.profile.race_setup_settle_us());
+    /* pass6.2: word snapshot immediately before the armed requeue (durable
+     * line before the dangerous call); the call itself is audited inside
+     * futex_op (FUTEXOP enter/leave). */
+    support::trial_futex_snap("pre_requeue", &wait_futex, &target_futex,
+                              &chain_futex);
     errno = 0;
     long rq = support::futex_op(&wait_futex, FUTEX_CMP_REQUEUE_PI, 1,
                                 reinterpret_cast<void *>(1),
                                 &target_futex, 0);
     pr_info("[route] CMP_REQUEUE_PI ret=%ld errno=%d; waiting route_done\n",
             rq, errno);
+    support::trial_stage("requeue_pi_issued");
+    support::trial_futex_snap("post_requeue", &wait_futex, &target_futex,
+                              &chain_futex);
     requeue_errno.store(rq < 0 ? errno : 0);
     if (rq < 0) {
         /* Failure snapshot, key=value. errno 35 (EDEADLK) is the intended
@@ -358,7 +397,13 @@ namespace ghostlock::race {
             pr_warning("PI race thread creation failed errno=%d\n", error);
             return 0;
         }
+        support::trial_stage("route_threads_created");
+        support::trial_futex_snap("threads_created",
+                                  &session::g_exploit_session.race.wait_futex,
+                                  &session::g_exploit_session.race.target_futex,
+                                  &session::g_exploit_session.race.chain_futex);
         route::RouteStatus status = session::g_exploit_session.race.run();
+        support::trial_stage("route_done");
         if (status.code == route::ROUTE_DIRTY_FAILURE) {
             support::fail_stop_dirty_race("route_done deadline", status.error_number);
         }
@@ -368,6 +413,11 @@ namespace ghostlock::race {
             support::fail_stop_dirty_race("PI worker join", join_error);
         }
         pr_info("[route] threads joined\n");
+        support::trial_stage("route_threads_joined");
+        support::trial_futex_snap("threads_joined",
+                                  &session::g_exploit_session.race.wait_futex,
+                                  &session::g_exploit_session.race.target_futex,
+                                  &session::g_exploit_session.race.chain_futex);
         return status.code == route::ROUTE_OK;
     }
 } // namespace ghostlock::race

@@ -55,6 +55,7 @@ namespace ghostlock::support {
 
     [[noreturn]] void fail_stop_dirty_race(const char *reason,
                                            int32_t error_number) noexcept {
+        trial_stage("exit_fail_stop");
         pr_error("terminal dirty race: %s errno=%d; stopping native process\n",
                  reason ? reason : "unknown", error_number);
         log_sync();

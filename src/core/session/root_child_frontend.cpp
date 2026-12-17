@@ -11,6 +11,7 @@
 #include "route/route_api.hpp"
 #include "session/exploit_session.hpp"
 #include "session/handoff_probe.hpp"
+#include "support/trial_log.hpp"
 
 #include <unistd.h>
 
@@ -24,6 +25,7 @@ namespace ghostlock::session::frontend {
 
     /* Stage: settle, root-shell handoff and KernelSU late-load. */
     StageResult run_root_child_handoff(ExploitSession &session, const VictimChain &chain) {
+        support::trial_stage("handoff_begin");
         const int32_t child_alive = chain.child_alive;
         const int32_t seccomp_ok = chain.seccomp_ok;
         const int32_t ever_rooted = chain.ever_rooted;

@@ -15,6 +15,7 @@
 #include "profile/entry.h"
 #include "support/fatal_error.hpp"
 #include "support/run_state.hpp"
+#include "support/trial_log.hpp"
 #include "route/orchestrator.hpp"
 
 #include <array>
@@ -27,6 +28,7 @@ using namespace ghostlock;
 
 int main(int argc, char **argv) {
     try {
+        support::trial_stage("exploit_start");
         profile::kernel_offsets decoded = {};
         std::array<char, 256> release_buf{};
         binary_profile::component_ids ids{
@@ -111,6 +113,7 @@ int main(int argc, char **argv) {
          * successful early stop (objective already met), not a full run. */
         const runtime::RunResult result = runtime::run_orchestrated_pipeline(
             session, selection, decoded, dump_dir, force_attack);
+        support::trial_stage("exit");
         switch (result.code) {
             case runtime::RunCode::Rejected:
                 pr_error("orchestrator rejected the component selection\n");

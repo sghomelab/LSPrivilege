@@ -41,4 +41,26 @@ namespace ghostlock::support {
         if (op == FUTEX_UNLOCK_PI && uaddr) *uaddr = 0;
         return 0;
     }
+
+    /* pass6.2 trial-log emitters: no-op in the harness (the real ones ride
+     * gl_log; the harness's script stubs do not persist a trial file). */
+    void trial_stage(const char *name) { (void) name; }
+    void trial_thread_event(const char *name, const char *event) {
+        (void) name;
+        (void) event;
+    }
+    void trial_futex_snap(const char *tag, const void *wait_word,
+                          const void *target_word, const void *chain_word) {
+        (void) tag;
+        (void) wait_word;
+        (void) target_word;
+        (void) chain_word;
+    }
+    void trial_hexmap(const char *tag, std::size_t base_off, const void *buf,
+                      std::size_t len) {
+        (void) tag;
+        (void) base_off;
+        (void) buf;
+        (void) len;
+    }
 } // namespace ghostlock::support
