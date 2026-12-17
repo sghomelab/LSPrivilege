@@ -60,6 +60,14 @@ namespace ghostlock::support {
      * guard. Owns its fd; moveless. */
     class TrialLogSink final {
     public:
+        /* pass6.3 R1: the fd is re-dup'd to at least kTrialLogHighFd
+         * (F_DUPFD_CLOEXEC) at open. The route's open_selected_fds() dup2
+         * sweep covers fds < PSELECT_ROUTE_NFDS (320); 700 is the same shield
+         * trace_fd already uses and is outside the sweep range. Without this
+         * the sweep replaced the sink fd right after STAGE:route_setup_done
+         * and every later write silently failed (pass6.2 bug, device-proven). */
+        static constexpr int kTrialLogHighFd = 700;
+
         TrialLogSink() noexcept = default;
         TrialLogSink(const TrialLogSink &) = delete;
         TrialLogSink &operator=(const TrialLogSink &) = delete;
@@ -70,21 +78,30 @@ namespace ghostlock::support {
         bool open(const char *path) noexcept {
             if (fd_ >= 0) return true;
             if (disabled_) return false;
-            fd_ = ::open(path,
-                         O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC |
-                                 O_SYNC,
-                         0666);
+            const int raw = ::open(path,
+                                   O_WRONLY | O_CREAT | O_TRUNC | O_APPEND |
+                                           O_CLOEXEC | O_SYNC,
+                                   0666);
+            if (raw < 0) {
+                disabled_ = true;
+                return false;
+            }
+            fd_ = ::fcntl(raw, F_DUPFD_CLOEXEC, kTrialLogHighFd);
+            ::close(raw);
             if (fd_ < 0) {
                 disabled_ = true;
                 return false;
             }
+            remember_path_(path);
             return true;
         }
 
         /* One durable write per line (the O_SYNC handle makes write()
-         * synchronous); partial writes are retried within the same call. The
-         * marker's room is reserved inside the cap so the final LOG_TRUNCATED
-         * line is always present and the file never exceeds the cap. */
+         * synchronous); partial writes are retried within the same call.
+         * pass6.3 R1: a failing write is never silently dropped - ONE
+         * best-effort reopen+append and rewrite, plus a sticky error that
+         * surfaces as `TRIALLOG_SINK_ERRORRecovered=<0|1> off=<n>` on the next
+         * successful write (off = bytes already durable when the error hit). */
         void write_line(const char *line, std::size_t len) noexcept {
             if (fd_ < 0 || line == nullptr || len == 0 || truncated_) return;
             const std::size_t marker = sizeof(kTrialLogTruncated) - 1;
@@ -94,25 +111,74 @@ namespace ghostlock::support {
                 truncated_ = true;
                 return;
             }
-            std::size_t off = 0;
-            while (off < len) {
-                const ssize_t n = ::write(fd_, line + off, len - off);
-                if (n <= 0) return;
-                off += static_cast<std::size_t>(n);
+            bool ok = write_all_(line, len);
+            if (!ok) {
+                error_off_ = written_;
+                recovered_ = false;
+                reopen_append_();
+                ok = fd_ >= 0 && write_all_(line, len);
+                recovered_ = ok;
+                sink_error_ = true;
             }
+            if (!ok) return;
             written_ += len;
+            if (sink_error_) {
+                sink_error_ = false;
+                char note[128];
+                const int n = snprintf(note, sizeof(note),
+                                       "TRIALLOG_SINK_ERRORRecovered=%d "
+                                       "off=%llu\n",
+                                       recovered_ ? 1 : 0, error_off_);
+                if (n > 0 && static_cast<std::size_t>(n) < sizeof(note)) {
+                    (void) write_all_(note, static_cast<std::size_t>(n));
+                }
+            }
         }
 
         [[nodiscard]] bool truncated() const noexcept { return truncated_; }
         [[nodiscard]] unsigned long long written() const noexcept {
             return written_;
         }
+        /* Test hook: lets a test simulate a swept/closed fd. */
+        [[nodiscard]] int fd() const noexcept { return fd_; }
 
     private:
+        void remember_path_(const char *path) noexcept {
+            if (path == nullptr) return;
+            std::size_t i = 0;
+            for (; i + 1 < sizeof(path_) && path[i] != 0; i++) path_[i] = path[i];
+            path_[i] = 0;
+        }
+
+        /* Best-effort reopen for the recovery path (append, never truncate). */
+        void reopen_append_() noexcept {
+            if (path_[0] == 0) return;
+            const int raw = ::open(path_,
+                                   O_WRONLY | O_APPEND | O_CLOEXEC | O_SYNC);
+            if (raw < 0) return;
+            const int dup = ::fcntl(raw, F_DUPFD_CLOEXEC, kTrialLogHighFd);
+            ::close(raw);
+            if (dup >= 0) fd_ = dup;
+        }
+
+        bool write_all_(const char *line, std::size_t len) noexcept {
+            std::size_t off = 0;
+            while (off < len) {
+                const ssize_t n = ::write(fd_, line + off, len - off);
+                if (n <= 0) return false;
+                off += static_cast<std::size_t>(n);
+            }
+            return true;
+        }
+
         int fd_ = -1;
         unsigned long long written_ = 0;
         bool truncated_ = false;
         bool disabled_ = false;
+        bool sink_error_ = false;
+        bool recovered_ = false;
+        unsigned long long error_off_ = 0;
+        char path_[128] = {};
     };
 
     /* Structured emitters (defined in util.cpp; all ride gl_log, so every

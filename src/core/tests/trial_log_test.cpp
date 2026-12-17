@@ -176,10 +176,45 @@ static void test_stage_ordering_contract() {
     remove(path.c_str());
 }
 
+/* pass6.3 R1: the sink fd must survive the route's dup2 sweep (fds < 320), and
+ * a swept/closed fd must recover instead of silently dropping lines. */
+static void test_sink_shield_and_recovery() {
+    const std::string path = make_path();
+    TrialLogSink sink;
+    assert(sink.open(path.c_str()));
+    /* shield: re-dup'd above the sweep threshold (same trick as trace_fd). */
+    assert(sink.fd() >= TrialLogSink::kTrialLogHighFd);
+    assert(sink.fd() >= 320);
+
+    /* simulate the sweep killing the descriptor anyway */
+    close(sink.fd());
+    char line[kTrialLogLineMax];
+    std::size_t len =
+            trial_log_format(line, sizeof(line), 1, 1, "after sweep\n", 12);
+    sink.write_line(line, len); /* recovery: reopen+append+rewrite */
+    assert(sink.fd() >= TrialLogSink::kTrialLogHighFd);
+    len = trial_log_format(line, sizeof(line), 2, 1, "next line\n", 10);
+    sink.write_line(line, len);
+
+    const std::string seen = read_all(path.c_str());
+    const std::size_t recovered = seen.find("after sweep\n");
+    const std::size_t marker =
+            seen.find("TRIALLOG_SINK_ERRORRecovered=1 off=0\n");
+    const std::size_t next = seen.find("next line\n");
+    assert(recovered != std::string::npos);
+    assert(marker != std::string::npos);
+    assert(next != std::string::npos);
+    /* the recovered line survives, the marker surfaces next to it */
+    assert(recovered < marker);
+    assert(marker < next);
+    remove(path.c_str());
+}
+
 int32_t main() {
     test_format();
     test_sink_order_and_visibility();
     test_size_guard();
     test_stage_ordering_contract();
+    test_sink_shield_and_recovery();
     return 0;
 }
