@@ -33,30 +33,27 @@ namespace ghostlock::support {
 
     /* Build one trial line: "[+%08lldms] [tid %5ld] " + message + '\n'. The
      * message is newline-normalized (exactly one trailing '\n') and the line
-     * is hard-capped at cap. Returns the bytes to write (0 on failure). */
+     * is hard-capped at cap (a truncated line stays newline-terminated).
+     * Returns the bytes to write (0 on failure). The single snprintf keeps
+     * the bound analyzer-visible (clang-tidy clean). */
     [[nodiscard]] inline std::size_t trial_log_format(
             char *out, std::size_t cap, long long ms, long tid,
             const char *msg, std::size_t msg_len) noexcept {
         if (out == nullptr || cap < 4 || msg == nullptr) return 0;
-        const int head = snprintf(out, cap, "[+%08lldms] [tid %5ld] ",
-                                  static_cast<long long>(ms),
-                                  static_cast<long>(tid));
-        if (head < 0) return 0;
-        std::size_t len = static_cast<std::size_t>(head);
-        if (len + 2 >= cap) {
-            out[0] = 0;
-            return 0;
-        }
         std::size_t n = msg_len;
         while (n > 0 && (msg[n - 1] == '\n' || msg[n - 1] == '\r')) n--;
-        /* keep one byte for '\n' and one for the NUL */
-        const std::size_t room = cap - 2 - len;
-        if (n > room) n = room;
-        std::memcpy(out + len, msg, n);
-        len += n;
-        out[len++] = '\n';
-        out[len] = 0;
-        return len;
+        if (n > 4096) n = 4096;
+        const int total = snprintf(out, cap, "[+%08lldms] [tid %5ld] %.*s\n",
+                                   static_cast<long long>(ms),
+                                   static_cast<long>(tid),
+                                   static_cast<int>(n), msg);
+        if (total < 0) return 0;
+        if (static_cast<std::size_t>(total) >= cap) {
+            out[cap - 2] = '\n';
+            out[cap - 1] = 0;
+            return cap - 1;
+        }
+        return static_cast<std::size_t>(total);
     }
 
     /* Persistent line sink: O_SYNC handle, one write per line, 8 MB stop
