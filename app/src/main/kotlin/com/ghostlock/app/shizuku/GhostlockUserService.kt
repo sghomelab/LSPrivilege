@@ -108,6 +108,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                     argv += listOf("--dump-kernel-log", debugDir)
                 }
                 callback.onLog("<b> starting native: ${binary.absolutePath}")
+                val startedAtMs = System.currentTimeMillis()
                 ProcessBuilder(argv)
                     .directory(workDir)
                     .redirectErrorStream(true)
@@ -150,6 +151,29 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                             start()
                         }
                         val exitCode = process.waitFor()
+                        // pass6.4 R3: parent-side process-exit record, durably
+                        // appended. SIGKILL is uncatchable in-process (lmkd /
+                        // MIUI killer / shizuku disconnect); the parent always
+                        // observes the death. If the phone REBOOTED instead,
+                        // this line never appears - its ABSENCE plus the child
+                        // log's last line is the kernel-death discriminator.
+                        // The exit code follows the UNIX 128+signal convention
+                        // for signal kills (see DIAGNOSIS9).
+                        runCatching {
+                            val durationMs = System.currentTimeMillis() - startedAtMs
+                            val status =
+                                if (exitCode >= 128) "signaled:${exitCode - 128}"
+                                else "exited:$exitCode"
+                            java.io.FileOutputStream(nativeLog, true).use { out ->
+                                out.write(
+                                    "PROC_EXIT pid=${runCatching { process.pid() }.getOrDefault(-1L)} " +
+                                        "status=$status duration_ms=$durationMs\n"
+                                        .toByteArray(Charsets.UTF_8),
+                                )
+                                out.flush()
+                                out.fd.sync()
+                            }
+                        }
                         callback.onLog("<b> native exited code=$exitCode")
                         Thread.sleep(200)
                         tailer.interrupt()
