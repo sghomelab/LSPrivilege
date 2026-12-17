@@ -278,6 +278,9 @@ namespace ghostlock::race {
                         race->armed_chain_word.load(),
                         __atomic_load_n(&race->target_futex, __ATOMIC_RELAXED),
                         __atomic_load_n(&race->chain_futex, __ATOMIC_RELAXED),
+                        __atomic_load_n(&race->wait_futex, __ATOMIC_RELAXED),
+                        race->owner_chain_done.load(),
+                        race->consumer_inflight.load(),
                         guard_enabled,
                     };
                     const TriggerGuardVerdict verdict =
@@ -291,20 +294,13 @@ namespace ghostlock::race {
                                  verdict.reason);
                     }
                     if (calls_this_seq == 0) {
-                        pr_info("CHAINSTATE attempt=%d wait=%u target=%u "
-                                "chain=%u parked=%d requeue_errno=%d "
-                                "requeue_ret=%ld owner_chain_done=%d "
-                                "consumer_inflight=%d guard=%s\n",
-                                seq, race->wait_futex, guard_state.target,
-                                guard_state.chain,
-                                (guard_state.waiter_waiting != 0 &&
-                                 guard_state.route_done == 0)
-                                        ? 1
-                                        : 0,
-                                guard_state.requeue_errno,
-                                (long) guard_state.requeue_ret,
-                                race->owner_chain_done.load(),
-                                race->consumer_inflight.load(), guard_token);
+                        /* pass6.4 R1: expect=/cur= fields make word drift
+                         * forensic-only (it no longer aborts). */
+                        char chainstate[256];
+                        const std::size_t n = trigger_chainstate_line(
+                                chainstate, sizeof(chainstate), seq,
+                                guard_state, guard_token);
+                        if (n > 0) pr_info("%s", chainstate);
                     }
                     if (!verdict.ok) {
                         pr_warning("TRIGGER-GUARD ABORT attempt=%d reason=%s "

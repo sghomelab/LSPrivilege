@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 using namespace ghostlock::race;
 
@@ -76,30 +77,58 @@ int32_t main() {
         s.requeue_errno = 0;
         assert(!trigger_guard_check(s).ok);
     }
-    /* word drift since arming */
+    /* pass6.4 R1: word drift is FORENSIC ONLY - a mutated word state must
+     * PASS (the pass6.3 identity check aborted every healthy trigger because
+     * the word legitimately mutates during PI chain processing). */
     {
         auto s = healthy();
-        s.target = s.armed_target ^ 1u;
+        s.target = s.armed_target ^ 0x80000000u;
+        s.chain = s.armed_chain + 7u;
+        s.wait = 0x80005f7fu;
         const auto v = trigger_guard_check(s);
-        assert(!v.ok);
-        assert(std::strcmp(v.reason, "target-word-changed") == 0);
+        assert(v.ok && !v.bypassed && v.reason[0] == 0);
     }
     {
-        auto s = healthy();
-        s.chain = s.armed_chain ^ 0x80000000u;
-        const auto v = trigger_guard_check(s);
-        assert(!v.ok);
-        assert(std::strcmp(v.reason, "chain-word-changed") == 0);
-    }
-    /* both words changed reports the first failure (target) */
-    {
+        /* even zeroed words against nonzero arming snapshots pass: the
+         * drift alone is not evidence of degradation */
         auto s = healthy();
         s.target = 0;
         s.chain = 0;
-        assert(std::strcmp(trigger_guard_check(s).reason,
-                           "target-word-changed") == 0);
+        assert(trigger_guard_check(s).ok);
     }
     /* the armed signature constant is the observed healthy value */
     assert(kRequeueArmedErrno == 35);
+
+    /* CHAINSTATE carries both expect= and cur= views of the words */
+    {
+        auto s = healthy();
+        s.armed_target = 0x11111111u;
+        s.armed_chain = 0x22222222u;
+        s.target = 0xaaaaaaaau;
+        s.chain = 0xbbbbbbbbu;
+        s.wait = 0x80005f7fu;
+        s.owner_chain_done = 1;
+        s.consumer_inflight = 1;
+        char line[256];
+        const std::size_t n =
+                trigger_chainstate_line(line, sizeof(line), 3, s, "pass");
+        assert(n > 0 && n < sizeof(line));
+        const std::string text(line);
+        assert(text.rfind("CHAINSTATE attempt=3 ", 0) == 0);
+        assert(text.find("wait=2147508095") != std::string::npos);
+        assert(text.find("target=2863311530") != std::string::npos);
+        assert(text.find("chain=3149642683") != std::string::npos);
+        assert(text.find("cur_target=2863311530") != std::string::npos);
+        assert(text.find("cur_chain=3149642683") != std::string::npos);
+        assert(text.find("expect_target=286331153") != std::string::npos);
+        assert(text.find("expect_chain=572662306") != std::string::npos);
+        assert(text.find("parked=1") != std::string::npos);
+        assert(text.find("requeue_errno=35") != std::string::npos);
+        assert(text.find("requeue_ret=-1") != std::string::npos);
+        assert(text.find("owner_chain_done=1") != std::string::npos);
+        assert(text.find("consumer_inflight=1") != std::string::npos);
+        assert(text.find("guard=pass") != std::string::npos);
+        assert(line[n - 1] == '\n');
+    }
     return 0;
 }
