@@ -167,14 +167,63 @@ Branch table:
 
 ## 6. Verification evidence (task 4)
 
-(filled in by the gate runs — see §7 commits)
+* Host tests (`build/host-test/*_test`): **25/25 pass** — including the new
+  `write_guard_test` vectors (§4). The 2 pre-existing non-building x86
+  binaries are unchanged (`tcp_zerocopy_route_test` aarch64 `yield` asm;
+  `cpp_link_probe_test` missing `cc1`).
+* NDK arm64 (`make -C src ghostlock`): exit 0, **zero warnings in touched
+  TUs** (`write_guard.hpp`, `select_stack_route.cpp`); only the 2 pre-existing
+  `tcp_zerocopy_route.cpp` sign-conversions.
+* `make -C src lint-tidy`: **3 findings = baseline**, identical lines on this
+  tree and on a fresh `48e64531` baseline build (`kernelsnitch/utils.h:152`,
+  `backend.cpp:570`, `backend.cpp:633`).
+* `tools/cmp_disasm.py` vs a fresh `48e64531` build (same toolchain):
+
+  ```
+  IDENTICAL owner_thread (98 instructions, strict)
+  IDENTICAL waiter_thread (1129 instructions, strict)
+  IDENTICAL consumer_thread (346 instructions, strict)
+  IDENTICAL run_main_route_threads (561 instructions, strict)
+  LAYOUT-SHIFT do_kernel5_fake_lock_route: 174 instructions, 1 annotated address operands differ
+  LAYOUT-SHIFT do_one_write: 137 instructions, 1 annotated address operands differ
+  MISSING multicast_owner_worker: base=False cur=False
+  MISSING multicast_waiter_worker: base=False cur=False
+  ```
+
+  The race/lifecycle functions are strict-identical (pass6.1 touches no race
+  code); the two LAYOUT-SHIFTs are shape-equal (address operands only — the
+  added log string references). The MISSING workers are absent in both builds
+  (LTO parity; the script counts them as failure — known owner-level quirk).
+* `select_stack_build_fdsets` (the changed function, outside the 8-target
+  list) reviewed instruction-by-instruction against the baseline build —
+  deposit ordering invariant proven in machine code:
+  * the deposit stores (`str x8, [x10, w9, uxtw #3]` = `fdset_put_word`,
+    loop at `0x35804..0x35878`) have **exactly one entry edge**
+    (`0x3578c → 0x357bc`), taken after all 8 `check_deposit_word` sites and
+    the zerocheck decision;
+  * the new abort block (`0x35880`: `reason=lock-slot-nonzero` line →
+    `mov w0, #-1` → epilogue) is reached only from the pick region (4 edges:
+    `0x350ec`, `0x35128`, `0x35220`, `0x3524c` — draw failure / exhausted /
+    span-guard cases) and never falls into the store loop;
+  * the per-word `check_deposit_word` abort paths (e.g. the `"lock"` word at
+    `0x35790`) return -1 before the loop; the compiler's placement of the
+    independent first check (`tree_pc`) before the pick block is a pure
+    reordering of read-only checks and is safe: every abort still precedes
+    every store;
+  * the W1 flip target words (`tree_left`/`pi_left` = `request->target`) are
+    byte-identical to the pass6 head (source and call skeleton).
+* The deposit path is `#if defined(__ANDROID__)` — host tests cover the pure
+  policy (`pick_lock_slot` / `slot_window_first_nonzero`) instead; the TU is
+  NDK-build-verified and device-gated at the next boot.
 
 ## 7. Commits
 
 (branch `fix/pi-layout-5.10.236`, on top of pass6 head `48e64531`)
 
-* this documentation commit — §1–§5 (evidence, static verification, design)
-* code commit — `write_guard.hpp` pick/scan policy + `select_stack_route.cpp`
-  integration
-* test commit — `write_guard_test` zeroess invariant + check-logic vectors
-* verification commit — §6 gate evidence
+* `7250e798` — this document §1–§5 (evidence, static verification, design)
+* `1656b58e` — code: `write_guard.hpp` pick/scan policy +
+  `select_stack_route.cpp` integration
+* `e61d7698` — test: `write_guard_test` zeroess invariant + check-logic
+  vectors
+* this documentation commit — §6 gate evidence (+ DIAGNOSIS5 §6.6 diagram
+  updated with the zerocheck funnel step)

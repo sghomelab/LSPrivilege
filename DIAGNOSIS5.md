@@ -300,7 +300,9 @@ flowchart TD
         st["stage target build<br/>(child_task + known offset)"] --> pre{"classify:<br/>zero-va → ZERO-PAGE → sprayed →<br/>image → struct proof → direct-map"}
         pre -->|"zero-page"| stop["class=zero-page<br/>mode=abort reason=zero-page-shared<br/>no write issued"]
         pre -->|other reject| stop
-        pre -->|allow| dep{"select deposit:<br/>8 word checks"}
+        pre -->|allow| zc{"lock-slot zero-check (pass6.1):<br/>source windows all zero?"}
+        zc -->|"fail ×4"| stop2["mode=abort<br/>reason=lock-slot-nonzero"]
+        zc -->|ok / next fresh slot| dep{"select deposit:<br/>8 word checks"}
         dep -->|"lock word → sprayed slot<br/>(base+0x2000+0x40n)"| race["PI race → induced stores<br/>(W1 flip target unchanged)"]
         dep -->|reject| fail37["route fail(37):<br/>no fd_set, no pselect, no walk"]
     end
