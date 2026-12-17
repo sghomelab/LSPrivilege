@@ -101,7 +101,9 @@ New pure header `src/core/attack/write_guard.hpp`:
   `[child_task - 0x10, child_task + max(known task offsets) + 0x40)` — every
   target these stages build is `child_task +` a compile-time/profile-known
   offset, so coverage is arithmetic, not heuristic.
-* `classify_write_target(va, len, img_lo, img_hi, spray_lo, spray_hi, proof)`
+* `classify_write_target(va, len, img_lo, img_hi, spray_lo, spray_hi,
+  map_lo, map_hi, proof)` (header is deliberately kernel-free — the
+  direct-map bounds are passed in; see its comment)
   → `{klass, allowed, reason}` with hierarchy:
 
   1. `va == 0` → `other`, reject (`zero-va`);
@@ -128,7 +130,9 @@ Funnels (all classify **before** any spray/route):
   `lock`) are classified before `pselect_put_waiter_word`; a reject fails
   the route at step 37 — no fd_set is armed, no `pselect`, no walk, no
   kernel store (this is the H-C net for a stale/reclaimed `fake_right`);
-* multicast fast-repair activate (direct `run_main_route_threads` caller).
+* multicast fast-repair activate (direct `run_main_route_threads` caller);
+* `GL_SLIDE_SCAN` env-gated diagnostic: arms a whole-direct-map proof for its
+  probe routes and restores `{}` on every exit path (scope-exit).
 
 Abort line format (requirement 4), identical at every funnel:
 
@@ -210,8 +214,85 @@ stage stops without issuing the write; an unwind failure reads
 
 ## 6. Verification evidence
 
-(filled in by the gate runs — see §7 commits)
+Host tests (`build/host-test/*_test` run from `src/`): **24/24 pass**. Two
+pre-existing non-building x86 binaries, unchanged from pass4:
+`tcp_zerocopy_route_test` (aarch64 `yield` inline asm at
+`tcp_zerocopy_route.cpp:47` does not assemble on x86) and
+`cpp_link_probe_test` (sandbox toolchain lacks `cc1` for the C compiler).
+
+NDK arm64 build (`make -C src ghostlock`, `ANDROID_NDK_HOME=ondk-r30.1`):
+**exit 0, zero warnings in all touched TUs** (`write_guard.hpp`,
+`exploit_session.*`, `cve_2026_43499_backend.cpp`, `select_stack_route.cpp`,
+`multicast_waiter_route.cpp`, `util.cpp`). The only build warnings are the 2
+pre-existing `tcp_zerocopy_route.cpp` sign-conversions (:352/:379). The
+`-llog` link resolves; the logcat mirror is present in the binary (tag
+`GhostLock`).
+
+`make -C src lint-tidy`: **3 findings = pass4 baseline** (no new findings):
+`kernelsnitch/utils.h:152` (unchanged), `backend.cpp:472→:564` and
+`backend.cpp:526→:627` (same two findings, line-shifted by the pass5
+insertions above them).
+
+Host data-flow harness (`host_attack_dataflow-test`): **pre-existing
+non-building on x86** — unguarded aarch64 asm in
+`slide_prefetch_once` (`backend.cpp`, present at pass4 too) does not assemble.
+Not part of the 24-test gate. The WIP's new host-link dependencies are wired
+and syntax-checked anyway: `FUTEX_UNLOCK_PI` added to the host
+`linux/futex.h` shim, `futex_op` stub added to `support_stub.cpp`
+(both compile clean with the harness flags).
+
+`cmp_disasm` vs a fresh build of `3e928bfa` (pass4 head, worktree, same
+strip/flags):
+
+```
+LAYOUT-SHIFT owner_thread: 74 instructions, 1 annotated address operands differ
+LAYOUT-SHIFT waiter_thread: 1129 instructions, 10 annotated address operands differ
+LAYOUT-SHIFT consumer_thread: 346 instructions, 9 annotated address operands differ
+LAYOUT-SHIFT run_main_route_threads: 561 instructions, 7 annotated address operands differ
+LAYOUT-SHIFT do_kernel5_fake_lock_route: 174 instructions, 4 annotated address operands differ
+SHAPE-DIFF do_one_write (137 instructions)
+MISSING multicast_owner_worker: base=False cur=False
+MISSING multicast_waiter_worker: base=False cur=False
+```
+
+All LAYOUT-SHIFTs: instruction shape identical, only symbol/address operands
+differ — the usual LTO data-layout shifts (g_exploit_session growth moves
+following .bss symbols). Multicast workers missing in **both** builds = parity
+(LTO-internalized, same as pass4).
+
+`do_one_write` (= `attack_write<SelectPolicy>`, the gate's tracked symbol)
+SHAPE-DIFF — reviewed line by line (137 = 137 instructions, 118 normalized
+differences), fully explained by the intended pass5 change:
+
+* head: `classify_write` (inline span/proof arithmetic, no side effects)
+  inlined in, the `=== <desc> ===` line rebuilt with the additive
+  `va=/len=/class=` keys, and the fail-closed `tbz verdict.allowed →
+  pr_warning(mode=abort) + return 0` replacing the old `in_direct_map` abort;
+* tail: **unchanged in content and order** —
+  `prepare_good_kernel_page` → store `heap.current.base` → cbz-fail →
+  timing log → `fflush`/`fsync` → `run_main_route_threads` → status return;
+* every `g_exploit_session`-relative access recomputes to the same member
+  offset (`heap.current.base` = session+0x460 in both); the one +0x10 delta
+  is the `exploit_t0()::t0` function-local static sitting right after
+  `g_exploit_session` in .bss, pushed by `write_proof` (base session size
+  0x668 → cur 0x678). No member offsets moved (write_proof is the last
+  struct member).
+
+No attack-code vs preparation/recovery ordering change; no write-path
+semantic change beyond classify → log → fail-closed, which is the pass5
+design itself. Gate satisfied by reviewed/annotated difference.
 
 ## 7. Commits
 
-(see git log, `fix/pi-layout-5.10.236`)
+(branch `fix/pi-layout-5.10.236`, on top of pass4 head `3e928bfa`)
+
+* `a64cbc19` — docs: pass5 trace (this document, §1–§5)
+* `6f6cee45` — wip checkpoint: write guard + unwind + instrumentation
+  (§2–§4 implementation: `write_guard.hpp`, session
+  `classify_write`/`write_proof`, backend funnels + W2/W3 region proofs +
+  W3 upfront validation + `unwind_pi_state` before the escalation stage,
+  select deposit checks, multicast fast-repair check, `gl_log` logcat
+  mirror + Makefile `-llog`, host shim/stub wiring)
+* `6291637e` — fix(attack): explicit `GL_KEEP_LOCK` override line in the
+  unwind log
+* this documentation commit — §6 verification evidence
