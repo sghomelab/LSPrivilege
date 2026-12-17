@@ -10,6 +10,10 @@
 #include "kernel/target.h"
 #include "kernelsnitch/kernelsnitch.h"
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
 /* Session aliases kept from the preprocessor era: the attack statements were
  * written with these short names, and references preserve every call site
  * without the macro. */
@@ -776,6 +780,15 @@ namespace ghostlock::support {
         va_start(ap, fmt);
         vprintf(fmt, ap);
         va_end(ap);
+#if defined(__ANDROID__)
+        /* pass5 INSTRUMENT: mirror every pr_* line to logcat (tag GhostLock)
+         * so the write map, aborts and unwind verdicts survive UI death — the
+         * process may hang or be killed right after the line is emitted and
+         * stdout/the trace file are then unreachable from the device. */
+        va_start(ap, fmt);
+        __android_log_vprint(ANDROID_LOG_INFO, "GhostLock", fmt, ap);
+        va_end(ap);
+#endif
         if (trace_fd == -2) {
             const int raw = open("/data/local/tmp/gl_trace.log",
                                  O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);

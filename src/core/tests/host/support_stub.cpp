@@ -1,6 +1,8 @@
 #include "host_attack_script.hpp"
 #include "support/decls.hpp"
 
+#include <linux/futex.h> /* host shim: FUTEX_UNLOCK_PI for the pass5 unwind stub */
+
 /* Host stubs for the side-effecting support primitives the attack data flow
  * calls. No allocation, no socket, no kernel page: a fake base is handed back
  * and the route stub ignores it. */
@@ -23,4 +25,20 @@ namespace ghostlock::support {
     int32_t quarantine_reclaim_sockets(void) { return 1; }
 
     void release_quarantined_reclaim_sockets(void) {}
+
+    /* pass5 unwind dependency: the harness never races, so the words are
+     * always 0 and this is not called at runtime; it exists only so
+     * backend.cpp's FUTEX_UNLOCK_PI unwind resolves. The dead-owner fixup
+     * the kernel performs is emulated (clear the word, return 0) so the
+     * unwind contract still holds if a future script sets a word. */
+    long futex_op(uint32_t *uaddr, int32_t op, uint32_t val,
+                  const void *timeout_or_value, uint32_t *uaddr2,
+                  uint32_t val3) {
+        (void) val;
+        (void) timeout_or_value;
+        (void) uaddr2;
+        (void) val3;
+        if (op == FUTEX_UNLOCK_PI && uaddr) *uaddr = 0;
+        return 0;
+    }
 } // namespace ghostlock::support

@@ -330,7 +330,30 @@ namespace ghostlock::route {
         }
     }
 
-    static void select_stack_build_fdsets(select_stack::SelectStackRoute *context) {
+    /* pass5: classify every address the walk will dereference as a store
+     * target or node pointer before a single word reaches the fd_set. The
+     * verdicts match the backend funnels (same session.write_proof), so a
+     * stale/reclaimed fake_right, an out-of-span task/lock or an unproven
+     * direct-map target aborts here: no deposit, no pselect, no kernel
+     * store. Returns 0 for a clean deposit, -1 on abort (mode=abort logged
+     * per word; every word is checked so the write map stays complete). */
+    static int32_t check_deposit_word(const char *name, uint64_t value) {
+        const auto verdict = session::g_exploit_session.classify_write(
+            static_cast<uintptr_t>(value), sizeof(uint64_t),
+            session::g_exploit_session.write_proof);
+        pr_info("pselect deposit_check name=%s va=%016zx len=%zu class=%s mode=%s\n",
+                name, (size_t) value, sizeof(uint64_t), verdict.klass,
+                verdict.allowed ? "allow" : "reject");
+        if (!verdict.allowed) {
+            pr_warning("pselect deposit_check mode=abort va=%016zx class=%s "
+                       "reason=%s name=%s\n",
+                       (size_t) value, verdict.klass, verdict.reason, name);
+            return -1;
+        }
+        return 0;
+    }
+
+    static int32_t select_stack_build_fdsets(select_stack::SelectStackRoute *context) {
         select_stack::FdSet *in = &context->input_set;
         select_stack::FdSet *out = &context->output_set;
         select_stack::FdSet *ex = &context->exception_set;
@@ -444,6 +467,16 @@ namespace ghostlock::route {
                 {11, 0, "deadline"},
                 {12, 0, "ww_ctx"},
             };
+            /* pass5: check every address-bearing word (both erase arms, the
+             * task pointer and the lock slot) before any of it is deposited. */
+            int32_t bad = 0;
+            bad |= check_deposit_word("tree_pc", words[0].value);
+            bad |= check_deposit_word("tree_left", words[2].value);
+            bad |= check_deposit_word("pi_pc", words[3].value);
+            bad |= check_deposit_word("pi_left", words[5].value);
+            bad |= check_deposit_word("task", words[6].value);
+            bad |= check_deposit_word("lock", words[7].value);
+            if (bad) return -1;
             for (size_t i = 0; i < std::size(words); i++) {
                 struct pselect_waiter_word *w = &words[i];
                 pselect_put_waiter_word(context, words_per_set,
@@ -487,12 +520,18 @@ namespace ghostlock::route {
                 {13, (session::g_exploit_session.heap.current.fake_lock), "lock"},
                 {14, 3, "wake_state"},
             };
+            /* pass5: the 6.6 layout's only address-bearing words. */
+            int32_t bad = 0;
+            bad |= check_deposit_word("task", words[10].value);
+            bad |= check_deposit_word("lock", words[11].value);
+            if (bad) return -1;
             for (size_t i = 0; i < std::size(words); i++) {
                 struct pselect_waiter_word *w = &words[i];
                 pselect_put_waiter_word(context, words_per_set,
                                         w->word, w->value, w->name);
             }
         }
+        return 0;
     }
 } // namespace ghostlock::route
 
@@ -528,7 +567,7 @@ namespace ghostlock::route::select_stack {
             return fail(32, errno);
         }
 
-        route::select_stack_build_fdsets(this);
+        if (route::select_stack_build_fdsets(this) != 0) return fail(37, 0);
         pr_info("pselect route setup shift=%d page=%016zx "
                 "fake_lock=%016zx fake_w0=%016zx fake_task=%016zx "
                 "in0=%016llx in3=%016llx out0=%016llx ex0=%016llx "
@@ -582,7 +621,10 @@ namespace ghostlock::route::select_stack {
                     (void) fail(35, errno);
                     break;
                 }
-                route::select_stack_build_fdsets(this);
+                if (route::select_stack_build_fdsets(this) != 0) {
+                    (void) fail(37, 0);
+                    break;
+                }
                 route::open_selected_fds(input_set.raw(), output_set.raw(),
                                          exception_set.raw(), block_fd(), pipe_write.get());
                 owned_input_set = input_set;

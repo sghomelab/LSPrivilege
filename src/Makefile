@@ -64,7 +64,7 @@ COMMON_FLAGS := -O2 -flto -Wall -Wextra -Wconversion -Wsign-conversion \
   -Icore -DTARGET_CONFIG_H=\"$(TARGET_CONFIG)\"
 CFLAGS := $(COMMON_FLAGS) -std=gnu11
 CXXFLAGS := $(COMMON_FLAGS) -std=c++23 -fno-rtti
-LDFLAGS := -fPIE -pie -pthread -flto -static-libstdc++
+LDFLAGS := -fPIE -pie -pthread -flto -static-libstdc++ -llog
 
 HOST_CC ?= cc
 HOST_CXX ?= c++
