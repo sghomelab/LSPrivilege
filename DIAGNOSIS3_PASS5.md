@@ -295,4 +295,136 @@ design itself. Gate satisfied by reviewed/annotated difference.
   mirror + Makefile `-llog`, host shim/stub wiring)
 * `6291637e` — fix(attack): explicit `GL_KEEP_LOCK` override line in the
   unwind log
-* this documentation commit — §6 verification evidence
+* `cd8c4eb7` — docs: §6 verification evidence + `cmp_disasm` review
+* this commit — §8 core-attack-code review record + stage-flow diagram
+
+## 8. Core attack code review record (AGENTS.md 核心攻击代码审查)
+
+Pass5 touches core attack code (route deposit prep, the `attack_write` exec
+funnel, and a new cleanup boundary on the exec path), so the full review
+applies. Scope: the touched code and its resource-lifetime closure only.
+
+### 8.1 Core-code marking
+
+| class | function | prep / lifetime / recovery code touched |
+|---|---|---|
+| exec funnel | `attack_write<M>` (cmp symbol `do_one_write`) | classify → log → abort head; `prepare_good_kernel_page` → route → status tail (order preserved) |
+| route deposit prep | `select_stack_build_fdsets` | 8 `check_deposit_word` calls inserted before the deposit loop; loop/body untouched |
+| cleanup boundary | `unwind_pi_state` (new) + its 4 call sites in `run<M>` | futex-word restore between W1 completion and W2 |
+| stage proofs | `victim_task_region`, `w3` upfront check, `slide_scan` scope-exit | arm/clear `session.write_proof`; no resource lifecycle |
+| fast-repair bypass | `MulticastPolicy::w2_fast_repair_activate` | classify before direct route fire |
+
+### 8.2 Ownership & lifecycle trace (Rust-style)
+
+| object | created / acquired | owner | borrowers | access window | termination | releaser |
+|---|---|---|---|---|---|---|
+| `session.write_proof` | value member of `g_exploit_session` (appended last) | session (process lifetime) | backend stages write it; `classify_write`, select deposit read it | set at stage entry, read only during that stage's writes/deposit (single writer per route) | process end | none (trivially copyable value) |
+| `race.{wait,target,chain}_futex` | `PiRace` fields in session | session (shared with race workers) | owner/waiter/consumer threads (writers, pre-join); `unwind_pi_state` (sole post-join accessor) | race start → `pthread_join` of all three workers | **unwound to 0 before escalation**; else escalation skip-and-report | `unwind_pi_state` via kernel `FUTEX_UNLOCK_PI` fixup |
+| deposit words / `FdSet`s | `SelectStackRoute` members | route instance | waiter thread (`pselect`), kernel walk (reads) | `execute()` deposit → route end | existing `disarm`/`destroy` protocol, **unchanged** | route |
+| lockzero slot | fresh `empty_zero_page` alias slot per route (0x40 stride) | kernel image page (borrowed target) | PI walk (kernel writes) | one route invocation | never reused (fresh-slot invariant; budget fail-closed) | n/a |
+| sprayed page `heap.current.base` | `prepare_good_kernel_page` | session heap context | payload stamps, `fake_*` fields, walk nodes | prepare → end of write attempt | existing `discard_prebuilt_page`, unchanged | support |
+| `child_task` region (proof) | derived from the perf-leak value | borrowed kernel address (victim `task_struct`, owned by kernel) | W2/W3/VR write-target construction | `spawn_victim` leak → chain-round end | child retirement (`kill`/`waitpid`, existing) | VictimContext |
+| `WriteTargetVerdict` | stack local per funnel | its frame | caller only | call duration | return | none (value) |
+
+Ownership kinds: `write_proof`/`verdict` = owned values; futex words = **shared**
+(session + workers, single post-join accessor); deposit/fd_set = owned by route,
+**borrowed** by the waiter thread and the kernel walk; lockzero slot / child task
+= **borrowed** kernel addresses (never freed by us); `parked_victim` transfers
+child ownership at handoff (`release_child`), untouched by pass5. No transfer
+patterns changed; appended `write_proof` is the last member, so no prior
+field's layout or lifetime moved (§6 offset proof).
+
+### 8.3 UAF check
+
+Pass5 allocates nothing and frees nothing: all new state is a value member or
+stack locals; every new code path is pure reads + logging + one futex syscall
+in `unwind_pi_state`. Kernel-side dangling references are the *pre-existing*
+deliberate primitives (walked stack waiter node parked in the never-reused
+lockzero slot; dead-owner PI state on `chain_futex` from the owner thread's
+exit) — pass5 *narrows* both: the futex residue is cleared before escalation
+(§3), the slot non-reuse invariant is documented and its budget enforced.
+The exploit-primitive exception is not extended to any auxiliary object,
+buffer, mapping or sync resource — none of those lifetimes changed.
+
+### 8.4 Termination points & cleanup order
+
+* Existing boundaries unchanged: `prepare_good_kernel_page` →
+  `discard_prebuilt_page`; `spawn_victim` → `kill`/`waitpid`; route
+  `execute` → `disarm` → `destroy`; quarantine sockets released after W1b
+  repair (multicast). Verified identical in source and in the
+  `do_one_write` disasm tail (§6).
+* New boundary: `unwind_pi_state` runs **after every race participant is
+  joined** (threads.cpp join/stop is unchanged and precedes `attack_write`'s
+  return) and **before the first stage that escalates** (W2). Disasm: at all
+  4 `run<M>` instantiation sites the call sits between W1 completion
+  (`timer_mark`/verify) and `attack::slab_drain`/`spawn_victim` (§8.5).
+* Path coverage: `w1` → Continue = the only path reaching escalation; the
+  unwind gate runs there unconditionally. `w1` → Failed/Done returns without
+  any later manipulation — the words may stay nonzero, but nothing consumes
+  them and the process is terminating (kernel `futex_exit_release` owns the
+  residue); escalation is never started on unproven state in any path.
+  Chain-round retries re-run the race and re-dirty the words **after** the
+  gate by design: the pass5 guarantee is the pre-escalation state, per spec.
+* Historical panic guard (AGENTS.md: PI-memory reclaim regressions): pass5
+  removes no reclaim call and moves none; `discard_prebuilt_page` and the
+  route destroy paths byte-identical in the funnels reviewed.
+
+### 8.5 Disassembly order verification (beyond the 8-function gate)
+
+Baseline = fresh `3e928bfa` build (same toolchain, same strip); see §6 for the
+`cmp_disasm` verdict. Additional order checks on the prep/recovery code:
+
+* `select_stack_build_fdsets`: a standalone symbol in **both** builds
+  (794 insns cur) — the deposit was never part of `waiter_thread`'s inlined
+  body in either build, which is why that function is shape-identical
+  (LAYOUT-SHIFT only). Its call sequence shows exactly 8
+  `classify_write` calls (6 = the 5.10 branch's tree×2/pi×2/task/lock words,
+  2 = the 6.6 branch's task/lock), each followed by its `mode=allow/reject`
+  `gl_log`; the checks sit before the inlined deposit stores, and a reject
+  returns `-1` before any store (source control flow at the `if (bad) return
+  -1;` cut). The `pselect_put_waiter_word` loop and word table are untouched
+  (deposit order preserved).
+* `unwind_pi_state` (136 insns, new): called at 4 sites (one per `run<M>`
+  instantiation path — Multicast ×2, Select, Tcp); each site reads
+  `W1 finish (timer_mark/verify/gl_log) → bl unwind_pi_state →
+  attack::slab_drain → spawn_victim` — the designed W1→unwind→W2 order in
+  machine code.
+* `attack_write<M>`: §6 (tail `prepare → route → status` order preserved).
+* `w2_fast_repair_activate`: classify → abort-or-log → `run_main_route_threads`
+  (the bypass caller now funnels through the same verdict before the direct
+  route fire).
+
+Invariant satisfied: attack code and its preparation/recovery keep their
+relative order; the only insertion points are the designed fail-closed cut
+(before deposit/route) and the designed cleanup boundary (W1→W2).
+
+### 8.6 Stage-flow diagram (L-level: state + cleanup boundary)
+
+```mermaid
+flowchart TD
+    subgraph stages [backend run<M> stage sequence]
+        setup[run_setup] --> w1["w1: SELinux route + W1b repair"]
+        w1 --> gate{"unwind_pi_state:<br/>wait/target/chain futex == 0?"}
+        gate -->|restored| drain[attack::slab_drain]
+        gate -->|"word stuck (live owner)"| skip["escalation=skip stage=w2<br/>mode=abort reason=futex-unwind-failed<br/>return Failed"]
+        drain --> w2["w2 chain: spawn → VR tag clear → cred write → verify"]
+        w2 --> w3["w3: flags/mode writes + seccomp probe"]
+        w3 --> handoff[frontend root_child handoff]
+    end
+
+    subgraph funnels [every kernel write passes a fail-closed funnel]
+        st["stage target build<br/>(child_task + known offset)"] --> pre{"retry_write_stage<br/>classify"}
+        pre -->|abort| stop["mode=abort va= class= reason=<br/>no write issued"]
+        pre -->|allow| aw{"attack_write<br/>classify + va/len/class log"}
+        aw -->|abort| stop
+        aw -->|allow| dep{"select deposit:<br/>8 word checks"}
+        dep -->|reject| fail37["route fail(37):<br/>no fd_set, no pselect, no walk"]
+        dep -->|allow| race["PI race → induced stores"]
+    end
+
+    w1 -.-> st
+    w2 -.-> st
+    w3 -.-> st
+```
+
+
