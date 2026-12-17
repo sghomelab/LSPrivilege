@@ -242,7 +242,7 @@ namespace ghostlock::profile {
         GHOSTLOCK_EXEC_U32(heap_kernelsnitch_timeout_ms)
         GHOSTLOCK_EXEC_U32(race_route_wait_ms)
         [[nodiscard]] uint32_t race_route_done_timeout_ms() const noexcept {
-            constexpr uint32_t kDefaultRouteDoneTimeoutMs = 300000;
+            constexpr uint32_t kDefaultRouteDoneTimeoutMs = 12000;
             return or_default(values_.execution.race_route_done_timeout_ms,
                               kDefaultRouteDoneTimeoutMs);
         }

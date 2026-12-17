@@ -42,8 +42,10 @@ namespace ghostlock::race {
         /* Waits for the route to finish and returns its outcome. A route that
          * reports Ok without a consumer call and success has not won the race, so
          * the returned outcome degrades to Retryable, matching the bool the
-         * previous free function returned. The wait itself is unbounded today:
-         * see TODO(pi-timeout-01). */
+         * previous free function returned. The wait is bounded by the
+         * profile's race_route_done_timeout_ms (default 12 s); a timeout
+         * returns ROUTE_DIRTY_FAILURE so the caller exits without reaching
+         * the W stages. */
         [[nodiscard]] ghostlock::route::RouteStatus run() noexcept;
 
         /* Business stop signal for the three workers; idempotent. */

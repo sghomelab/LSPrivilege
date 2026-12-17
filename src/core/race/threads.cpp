@@ -249,7 +249,9 @@ namespace ghostlock::race {
 
 /* Wait for the parked waiter/owner pair, trigger the PI requeue and return the
  * route outcome once the waiter reported completion. The count/timeout policy
- * lives in outcome_with_counters() and TODO(pi-timeout-01). */
+ * lives in outcome_with_counters(); the route_done wait is bounded by the
+ * profile's race_route_done_timeout_ms (default 12 s) and maps a timeout to
+ * ROUTE_DIRTY_FAILURE. */
 ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
     run_start_ms.store(now_mono_ms());
     while (!waiter_waiting.load() || !owner_started.load())
@@ -279,17 +281,31 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
                 consumer_inflight.load(), errno == EDEADLK ? 1 : 0,
                 elapsed_since_ms(run_start_ms.load()));
     }
-    /* TODO(pi-timeout-01): This wait has no deadline. A route that stalls in
-     * the race window (observed when the Shizuku log pipe applied
-     * backpressure) parks the process forever and the corrupted PI chain is
-     * never disarmed. Bound the wait from profile::TargetProfile.execution and map a
-     * timeout to ROUTE_DIRTY_FAILURE instead of looping indefinitely. */
+    /* route_done wait is bounded by the profile (race_route_done_timeout_ms,
+     * default 12 s). A route that stalls in the race window (observed when
+     * the Shizuku log pipe applied backpressure) times out here, logs the
+     * race state and maps to ROUTE_DIRTY_FAILURE; the caller answers that
+     * with fail_stop_dirty_race() (exit 70), so the W1/W2/W3 stages are
+     * never reached and the dead process takes its PI workers with it. */
     struct timespec wait_started{};
     SYSCHK(clock_gettime(CLOCK_MONOTONIC, &wait_started));
     const double timeout_ms = static_cast<double>(
         session::g_exploit_session.profile.race_route_done_timeout_ms());
     while (!route_done.load()) {
         if (runtime_time::runtime_elapsed_ms(&wait_started) >= timeout_ms) {
+            /* Timeout snapshot, key=value: a stall that does not panic
+             * still leaves the last race state in the fsynced trace log. */
+            pr_info("[route] route_done_timeout requeue_errno=%d wait_futex=%u "
+                    "target_futex=%u chain_futex=%u waiter_parked=%d "
+                    "owner_chain_done=%d consumer_calls=%d "
+                    "consumer_inflight=%d pi_blocked_on=%d timeout_ms=%u "
+                    "elapsed_ms=%lld\n",
+                    requeue_errno.load(), wait_futex, target_futex, chain_futex,
+                    waiter_waiting.load(), owner_chain_done.load(),
+                    consumer_calls.load(), consumer_inflight.load(),
+                    requeue_errno.load() == EDEADLK ? 1 : 0,
+                    static_cast<uint32_t>(timeout_ms),
+                    elapsed_since_ms(run_start_ms.load()));
             return route::RouteStatus{
                 .code = route::ROUTE_DIRTY_FAILURE,
                 .step = 21,
