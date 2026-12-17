@@ -253,7 +253,8 @@ namespace ghostlock::race {
                      * panicking kernel takes with it (pr_info persists and
                      * fsyncs the trace log). Logged before the call so it
                      * survives the panic this call can cause. */
-                    pr_info("[route] trigger_diag tid=%d nice=%d call=%d "
+                    pr_info("[route] trigger_diag tag=sched_setattr tid=%d "
+                            "nice=%d call=%d "
                             "wait_futex=%u target_futex=%u chain_futex=%u "
                             "owner_chain_done=%d requeue_errno=%d "
                             "pi_blocked_on=%d elapsed_ms=%lld\n",

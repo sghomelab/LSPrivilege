@@ -747,7 +747,8 @@ namespace ghostlock::route::select_stack {
             }
             support::trial_futex_snap("preselect_enter", &race->wait_futex,
                                       &race->target_futex, &race->chain_futex);
-            pr_info("pselect pre-select attempt=%d/%d compact=%d +%.0fms\n",
+            pr_info("pselect pre-select attempt=%d/%d compact=%d +%.0fms "
+                    "tag=pselect\n",
                     attempt, attempts, layout.compact_waiter.value_or(0),
                     route::fops_elapsed_ms(&route_t0));
             errno = 0;
@@ -771,6 +772,10 @@ namespace ghostlock::route::select_stack {
                     exception_set.raw(), &timeout);
             }
             select_errno = errno;
+            /* pass6.3 R2: uniform post-call audit immediately after the armed
+             * syscall returned (pair shares tag=pselect with the enter line). */
+            pr_info("SYSPOST tag=pselect ret=%d errno=%d t=%lldus\n",
+                    select_result, select_errno, support::trial_now_us());
             route::restore_standard_io(stdio_backup);
             pr_info("pselect post-select attempt=%d/%d compact=%d +%.0fms ret=%d "
                     "errno=%d\n",
