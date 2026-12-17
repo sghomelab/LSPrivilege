@@ -203,7 +203,26 @@ namespace ghostlock::session::victim {
 
     int32_t verify_selinux_stage(void *context) {
         (void) context;
-        if (!attack::check_selinux_off()) return 0;
+        /* pass6.3 R5: log WHY each W1 attempt retries. The verification logic
+         * is unchanged - check_selinux_off() stays the decision; the raw
+         * enforce byte is read for the log only. attempt is the verification
+         * call index (correlate with the surrounding `w1 attempt N/M` lines). */
+        static int32_t verify_call = 0;
+        char observed = '?';
+        {
+            support::UniqueFd efd(
+                open("/sys/fs/selinux/enforce", O_RDONLY | O_CLOEXEC));
+            if (efd.valid()) {
+                char probe[2] = {0, 0};
+                if (read(efd.get(), probe, 1) == 1) observed = probe[0];
+            }
+        }
+        const int32_t achieved = attack::check_selinux_off();
+        ++verify_call;
+        pr_info("W1VERIFY attempt=%d outcome=%s check=selinux_enforce "
+                "observed=%c expected=0\n",
+                verify_call, achieved ? "achieved" : "not_achieved", observed);
+        if (!achieved) return 0;
         pr_success("SELinux permissive\n");
         return 1;
     }
