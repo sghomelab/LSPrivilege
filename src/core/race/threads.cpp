@@ -14,6 +14,30 @@
 
 using namespace ghostlock;
 
+namespace {
+    /* Monotonic clock in ms; -1 if the clock cannot be read. */
+    int64_t now_mono_ms(void) {
+        struct timespec ts{};
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+            return -1;
+        }
+        return static_cast<int64_t>(ts.tv_sec) * 1000LL +
+               static_cast<int64_t>(ts.tv_nsec / 1000000L);
+    }
+
+    /* Elapsed ms since a race start reference; -1 when the reference is unset. */
+    long long elapsed_since_ms(int64_t start_ms) {
+        if (start_ms <= 0) {
+            return -1;
+        }
+        const int64_t now = now_mono_ms();
+        if (now < 0) {
+            return -1;
+        }
+        return static_cast<long long>(now - start_ms);
+    }
+} // namespace
+
 namespace ghostlock::race {
     void *waiter_thread(void *arg) {
         auto *race = static_cast<PiRace *>(arg);
@@ -182,6 +206,20 @@ namespace ghostlock::race {
                      * EDEADLK left it), the walk erases through the fake lock
                      * and performs the write. A futex op here would race the
                      * dangling state with its own PI processing, so none. */
+                    /* Trigger snapshot, key=value: the last userspace state a
+                     * panicking kernel takes with it (pr_info persists and
+                     * fsyncs the trace log). Logged before the call so it
+                     * survives the panic this call can cause. */
+                    pr_info("[route] trigger_diag tid=%d nice=%d call=%d "
+                            "wait_futex=%u target_futex=%u chain_futex=%u "
+                            "owner_chain_done=%d requeue_errno=%d "
+                            "pi_blocked_on=%d elapsed_ms=%lld\n",
+                            tid, consumer_nice, race->consumer_calls.load(),
+                            race->wait_futex, race->target_futex,
+                            race->chain_futex, race->owner_chain_done.load(),
+                            race->requeue_errno.load(),
+                            race->requeue_errno.load() == EDEADLK ? 1 : 0,
+                            elapsed_since_ms(race->run_start_ms.load()));
                     long sched_ret = support::sched_setattr_tid(tid, consumer_nice);
                     if (sched_ret == 0) race->consumer_success.fetch_add(1);
                     race->consumer_inflight.store(0);
@@ -213,6 +251,7 @@ namespace ghostlock::race {
  * route outcome once the waiter reported completion. The count/timeout policy
  * lives in outcome_with_counters() and TODO(pi-timeout-01). */
 ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
+    run_start_ms.store(now_mono_ms());
     while (!waiter_waiting.load() || !owner_started.load())
         usleep(session::g_exploit_session.profile.race_state_poll_interval_us());
     pr_info("[route] waiter parked; owner started\n");
@@ -225,6 +264,21 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
                                 &target_futex, 0);
     pr_info("[route] CMP_REQUEUE_PI ret=%ld errno=%d; waiting route_done\n",
             rq, errno);
+    requeue_errno.store(rq < 0 ? errno : 0);
+    if (rq < 0) {
+        /* Failure snapshot, key=value. errno 35 (EDEADLK) is the intended
+         * poison per the owner-takes-chain-futex-first ordering; the dump
+         * records the word values and flags that prove the precondition
+         * chain on failed launches. */
+        pr_info("[route] requeue_diag ret=%ld errno=%d wait_futex=%u "
+                "target_futex=%u chain_futex=%u waiter_parked=%d "
+                "owner_chain_done=%d consumer_inflight=%d pi_blocked_on=%d "
+                "elapsed_ms=%lld\n",
+                rq, errno, wait_futex, target_futex, chain_futex,
+                waiter_waiting.load(), owner_chain_done.load(),
+                consumer_inflight.load(), errno == EDEADLK ? 1 : 0,
+                elapsed_since_ms(run_start_ms.load()));
+    }
     /* TODO(pi-timeout-01): This wait has no deadline. A route that stalls in
      * the race window (observed when the Shizuku log pipe applied
      * backpressure) parks the process forever and the corrupted PI chain is

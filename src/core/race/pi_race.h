@@ -88,6 +88,13 @@ namespace ghostlock::race {
         const ghostlock::memory::WriteRequest *request = nullptr;
         ghostlock::route::RouteStatus route_status{};
 
+        /* Diagnostic fields, appended last on purpose: the goal-B key=value
+         * race-state dumps read them, and keeping them after every
+         * kernel-visible field leaves the offsets used by the
+         * cmp_disasm-gated worker threads unchanged. */
+        std::atomic<int32_t> requeue_errno;
+        std::atomic<int64_t> run_start_ms;
+
     private:
         [[nodiscard]] int32_t abort_startup() noexcept;
     };

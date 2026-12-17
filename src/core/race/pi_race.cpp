@@ -34,6 +34,8 @@ bool ghostlock::race::PiRace::reset(
     consumer_cpu = consumer_cpu_value;
     request = nullptr;
     route_status = route::RouteStatus{.code = route::ROUTE_RETRYABLE};
+    requeue_errno.store(0, std::memory_order_relaxed);
+    run_start_ms.store(0, std::memory_order_relaxed);
     return true;
 }
 
