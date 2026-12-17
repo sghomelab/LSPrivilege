@@ -123,6 +123,19 @@ namespace ghostlock::race {
         while (!race->owner_stop.load()) sleep(1);
         if (lock_target == 0 && !getenv("GL_KEEP_LOCK"))
             support::futex_op(&race->target_futex, FUTEX_UNLOCK_PI, 0, nullptr, nullptr, 0);
+        /* pass6, crash #11: release chain_futex before exiting. The waiter's
+         * FUTEX_UNLOCK_PI hands chain_futex to this thread via PI handoff, and
+         * a thread exiting while holding a PI futex leaves a dead-owner word
+         * (observed 0x80005F7F after the pass5 trial) that nobody can clear:
+         * a non-owner FUTEX_UNLOCK_PI returns EPERM (observed errno=1 in the
+         * pass5 unwind). GL_KEEP_LOCK only ever gated target_futex, so this
+         * release is unconditional (even under GL_KEEP_LOCK) and the pass5
+         * unwind stays a pure VERIFIER (expect before=0 clean=1). */
+        errno = 0;
+        long chain_release = support::futex_op(&race->chain_futex, FUTEX_UNLOCK_PI,
+                                               0, nullptr, nullptr, 0);
+        pr_info("owner chain_futex release ret=%ld errno=%d\n", chain_release,
+                errno);
         return nullptr;
     }
 
