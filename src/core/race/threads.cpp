@@ -102,11 +102,49 @@ namespace ghostlock::race {
         return nullptr;
     }
 
+    /* Render a cpuset as a compact "0,2,5" string for the pin diagnostics. */
+    static void consumer_cpu_mask_string(const cpu_set_t &set, char *out, size_t out_size) {
+        size_t off = 0;
+        const long online = sysconf(_SC_NPROCESSORS_ONLN);
+        const int32_t n = (online > 0 && online < CPU_SETSIZE)
+                              ? static_cast<int32_t>(online)
+                              : CPU_SETSIZE;
+        for (int32_t i = 0; i < n && off + 5 < out_size; i++) {
+            if (CPU_ISSET(i, &set)) {
+                off += static_cast<size_t>(
+                    snprintf(out + off, out_size - off, "%s%d", off ? "," : "", i));
+            }
+        }
+        if (off == 0) snprintf(out, out_size, "none");
+    }
+
     void *consumer_thread(void *arg) {
         auto *race = static_cast<PiRace *>(arg);
         support::disable_rseq_for_thread();
-        kernel::pin_to_core(static_cast<size_t>(race->consumer_cpu));
-        pr_info("consumer thread running on cpu=%d\n", sched_getcpu());
+        /* The profile's recommended consumer core, overridable via GL_CONSUMER_CPU
+         * for field testing (the profile value stays authoritative otherwise). */
+        int32_t pin_cpu = race->consumer_cpu;
+        if (const char *ovr = getenv("GL_CONSUMER_CPU")) {
+            const int32_t v = atoi(ovr);
+            if (v >= 0 && v < CPU_SETSIZE) pin_cpu = v;
+        }
+        /* sched_setaffinity() updates the allowed mask but does not force an
+         * immediate migration, so a sched_getcpu() right after the pin reports
+         * the core the scheduler placed the thread on (possibly a big core),
+         * not the pinned one. Verify the mask took, retry once, then yield so
+         * the thread is actually on the pinned core before the race window. */
+        cpu_set_t allowed{};
+        for (int32_t attempt = 0; attempt < 2; attempt++) {
+            kernel::pin_to_core(static_cast<size_t>(pin_cpu));
+            if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0 &&
+                CPU_ISSET(pin_cpu, &allowed)) break;
+            sched_yield();
+        }
+        sched_yield();
+        char mask[128];
+        consumer_cpu_mask_string(allowed, mask, sizeof(mask));
+        pr_info("consumer thread running on cpu=%d (pinned=%d allowed=%s)\n",
+                sched_getcpu(), pin_cpu, mask);
         int32_t seen = 0;
         while (!race->consumer_stop.load()) {
             int32_t seq = race->consumer_go.load();
