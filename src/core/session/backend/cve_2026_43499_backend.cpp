@@ -32,6 +32,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <signal.h>
 #include <setjmp.h>
 #include <optional>
@@ -172,6 +173,11 @@ namespace ghostlock::session::backend {
                 uint32_t before = *fw.word;
                 uint32_t after = before;
                 if (before != 0) {
+                    if (strcmp(fw.name, "target_futex") == 0 &&
+                        getenv("GL_KEEP_LOCK")) {
+                        pr_warning("unwind GL_KEEP_LOCK override "
+                                   "futex=target_futex: restoring 0\n");
+                    }
                     errno = 0;
                     const long ret = support::futex_op(fw.word, FUTEX_UNLOCK_PI, 0,
                                                        nullptr, nullptr, 0);
