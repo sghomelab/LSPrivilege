@@ -861,6 +861,20 @@ namespace ghostlock::support {
 } // namespace ghostlock::support
 
 namespace ghostlock::support {
+    namespace {
+        /* pass6.2/6.3: the single trial-log sink instance. gl_log writes it;
+         * trial_log_fd() exposes its live fd (the fatal-signal recorder needs
+         * the raw descriptor). */
+        support::TrialLogSink &trial_log_sink() noexcept {
+            static support::TrialLogSink sink;
+            return sink;
+        }
+    } // namespace
+
+    int trial_log_fd() noexcept {
+        return trial_log_sink().fd();
+    }
+
     void gl_log(const char *fmt, ...) {
         static int trace_fd = -2;
         va_list ap;
@@ -896,10 +910,9 @@ namespace ghostlock::support {
          * trial. Truncate/create fresh on the first line of each process
          * (one clean file per trial); 8 MB stop guard (LOG_TRUNCATED). */
         {
-            static support::TrialLogSink trial;
+            support::TrialLogSink &trial = trial_log_sink();
             static long long start_ms = -1;
-            static bool dir_tried = false;
-            if (!dir_tried) {
+            static bool dir_tried = false;            if (!dir_tried) {
                 dir_tried = true;
                 (void) mkdir("/data/local/tmp/ghostlock-app", 0777);
             }

@@ -122,7 +122,7 @@ NATIVE_HOST_TESTS := \
   profile_binary_test futex_hash_test number_parse_test \
   runtime_paths_test handoff_probe_test victim_context_test \
   run_state_test address_space_test cpp_link_probe_test \
-  write_guard_test trial_log_test trigger_guard_test
+  write_guard_test trial_log_test trigger_guard_test trial_signal_test
 
 native-host-tests: $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS))
 	@status=0; for test in $^; do $$test || status=1; done; exit $$status
@@ -199,6 +199,10 @@ $(HOST_BUILD_DIR)/trial_log_test: core/tests/trial_log_test.cpp core/support/tri
 $(HOST_BUILD_DIR)/trigger_guard_test: core/tests/trigger_guard_test.cpp core/race/trigger_guard.hpp
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/trigger_guard_test.cpp -o $@
+
+$(HOST_BUILD_DIR)/trial_signal_test: core/tests/trial_signal_test.cpp core/support/trial_signal.hpp
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/trial_signal_test.cpp -o $@
 
 $(HOST_BUILD_DIR)/native_resource_test: core/tests/native_resource_test.cpp core/support/native_resource.cpp core/support/native_resource.hpp core/support/native_result.hpp
 	@mkdir -p $(HOST_BUILD_DIR)

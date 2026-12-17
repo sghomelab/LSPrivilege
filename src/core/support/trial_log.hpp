@@ -23,6 +23,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include "support/trial_signal.hpp"
+
 namespace ghostlock::support {
     /* Cap the file so a runaway loop cannot fill /data. 8 MB (owner addendum
      * allows 4 -> 8 for the diagnostic density). On overflow the sink writes a
@@ -93,6 +95,8 @@ namespace ghostlock::support {
                 return false;
             }
             remember_path_(path);
+            /* pass6.3 R6: keep the fatal-signal recorder on the live fd. */
+            trial_signal_set_fd(fd_);
             return true;
         }
 
@@ -158,7 +162,10 @@ namespace ghostlock::support {
             if (raw < 0) return;
             const int dup = ::fcntl(raw, F_DUPFD_CLOEXEC, kTrialLogHighFd);
             ::close(raw);
-            if (dup >= 0) fd_ = dup;
+            if (dup >= 0) {
+                fd_ = dup;
+                trial_signal_set_fd(fd_);
+            }
         }
 
         bool write_all_(const char *line, std::size_t len) noexcept {
@@ -183,8 +190,7 @@ namespace ghostlock::support {
 
     /* Structured emitters (defined in util.cpp; all ride gl_log, so every
      * sink sees them). */
-    /* Absolute CLOCK_MONOTONIC microseconds - the reconstruction clock. */
-    [[nodiscard]] inline long long trial_now_us() noexcept {
+    /* Absolute CLOCK_MONOTONIC microseconds - the reconstruction clock. */    [[nodiscard]] inline long long trial_now_us() noexcept {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         return static_cast<long long>(ts.tv_sec) * 1000000LL +
@@ -201,6 +207,9 @@ namespace ghostlock::support {
     /* HEXMAP tag=.. off=.. <32 bytes hex> per line - payload source windows. */
     void trial_hexmap(const char *tag, std::size_t base_off, const void *buf,
                       std::size_t len);
+    /* The live trial-log sink fd (-1 before the first line): what the
+     * fatal-signal recorder installs on (pass6.3 R6). */
+    [[nodiscard]] int trial_log_fd() noexcept;
 } // namespace ghostlock::support
 
 #endif // GHOSTLOCK_SUPPORT_TRIAL_LOG_HPP

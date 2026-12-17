@@ -29,6 +29,9 @@ using namespace ghostlock;
 int main(int argc, char **argv) {
     try {
         support::trial_stage("exploit_start");
+        /* pass6.3 R6: fatal-signal recorder on the trial-log fd (a userspace
+         * kill must never look like a kernel panic). */
+        support::trial_signal_install(support::trial_log_fd());
         profile::kernel_offsets decoded = {};
         std::array<char, 256> release_buf{};
         binary_profile::component_ids ids{
