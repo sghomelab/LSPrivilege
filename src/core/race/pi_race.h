@@ -96,6 +96,13 @@ namespace ghostlock::race {
          * cmp_disasm-gated worker threads unchanged. */
         std::atomic<int32_t> requeue_errno;
         std::atomic<int64_t> run_start_ms;
+        /* pass6.3 R3/R4: arming snapshots for the trigger guard and the last
+         * CMP_REQUEUE_PI return for the CHAINSTATE line. Appended after every
+         * kernel-visible field so the cmp_disasm-gated worker threads keep
+         * their field offsets. */
+        std::atomic<int64_t> requeue_ret;
+        std::atomic<uint32_t> armed_target_word;
+        std::atomic<uint32_t> armed_chain_word;
 
     private:
         [[nodiscard]] int32_t abort_startup() noexcept;

@@ -11,6 +11,7 @@
 #include "route/route_controller.h"
 #include "route/route_policy.hpp"
 #include "session/exploit_session.hpp"
+#include "race/trigger_guard.hpp"
 #include "support/trial_log.hpp"
 
 using namespace ghostlock;
@@ -212,6 +213,15 @@ namespace ghostlock::race {
         /* pass6.2: lifecycle event (the pin confirmation above already carries
          * the CPU; the event carries the TID). */
         support::trial_thread_event("consumer", "start");
+        /* pass6.3 R3: the trigger guard is fail-closed; GL_TRIGGER_GUARD=0
+         * disables it (owner-approved experiments only). */
+        bool guard_enabled = true;
+        if (const char *ovr = getenv("GL_TRIGGER_GUARD")) {
+            if (ovr[0] == '0') guard_enabled = false;
+        }
+        if (!guard_enabled) {
+            pr_warning("TRIGGER-GUARD disabled by GL_TRIGGER_GUARD=0\n");
+        }
         int32_t seen = 0;
         while (!race->consumer_stop.load()) {
             int32_t seq = race->consumer_go.load();
@@ -253,6 +263,61 @@ namespace ghostlock::race {
                      * panicking kernel takes with it (pr_info persists and
                      * fsyncs the trace log). Logged before the call so it
                      * survives the panic this call can cause. */
+                    /* pass6.3 R3/R4: fail-closed trigger guard + one
+                     * CHAINSTATE line per armed attempt. Firing into a
+                     * degraded chain panicked the kernel (DIAGNOSIS8): abort
+                     * instead, end this seq (consumer_go=0) and let the
+                     * existing counters degrade the attempt to Retryable so
+                     * the stage retry re-arms cleanly. */
+                    const TriggerGuardState guard_state{
+                        race->waiter_waiting.load(),
+                        race->route_done.load(),
+                        race->requeue_errno.load(),
+                        race->requeue_ret.load(),
+                        race->armed_target_word.load(),
+                        race->armed_chain_word.load(),
+                        __atomic_load_n(&race->target_futex, __ATOMIC_RELAXED),
+                        __atomic_load_n(&race->chain_futex, __ATOMIC_RELAXED),
+                        guard_enabled,
+                    };
+                    const TriggerGuardVerdict verdict =
+                            trigger_guard_check(guard_state);
+                    char guard_token[64];
+                    if (verdict.ok) {
+                        snprintf(guard_token, sizeof(guard_token), "%s",
+                                 verdict.bypassed ? "bypass" : "pass");
+                    } else {
+                        snprintf(guard_token, sizeof(guard_token), "abort:%s",
+                                 verdict.reason);
+                    }
+                    if (calls_this_seq == 0) {
+                        pr_info("CHAINSTATE attempt=%d wait=%u target=%u "
+                                "chain=%u parked=%d requeue_errno=%d "
+                                "requeue_ret=%ld owner_chain_done=%d "
+                                "consumer_inflight=%d guard=%s\n",
+                                seq, race->wait_futex, guard_state.target,
+                                guard_state.chain,
+                                (guard_state.waiter_waiting != 0 &&
+                                 guard_state.route_done == 0)
+                                        ? 1
+                                        : 0,
+                                guard_state.requeue_errno,
+                                (long) guard_state.requeue_ret,
+                                race->owner_chain_done.load(),
+                                race->consumer_inflight.load(), guard_token);
+                    }
+                    if (!verdict.ok) {
+                        pr_warning("TRIGGER-GUARD ABORT attempt=%d reason=%s "
+                                   "requeue_errno=%d pi_blocked_on=%d "
+                                   "target_word=%u chain_word=%u\n",
+                                   seq, verdict.reason,
+                                   guard_state.requeue_errno,
+                                   guard_state.requeue_errno == EDEADLK ? 1 : 0,
+                                   guard_state.target, guard_state.chain);
+                        race->consumer_go.store(0);
+                        race->consumer_inflight.store(0);
+                        break;
+                    }
                     pr_info("[route] trigger_diag tag=sched_setattr tid=%d "
                             "nice=%d call=%d "
                             "wait_futex=%u target_futex=%u chain_futex=%u "
@@ -310,6 +375,10 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
      * futex_op (FUTEXOP enter/leave). */
     support::trial_futex_snap("pre_requeue", &wait_futex, &target_futex,
                               &chain_futex);
+    /* pass6.3 R3: arm the trigger guard's expected word copies at the same
+     * moment as the pre_requeue FUTEXSNAP. */
+    armed_target_word.store(__atomic_load_n(&target_futex, __ATOMIC_RELAXED));
+    armed_chain_word.store(__atomic_load_n(&chain_futex, __ATOMIC_RELAXED));
     errno = 0;
     long rq = support::futex_op(&wait_futex, FUTEX_CMP_REQUEUE_PI, 1,
                                 reinterpret_cast<void *>(1),
@@ -320,6 +389,7 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
     support::trial_futex_snap("post_requeue", &wait_futex, &target_futex,
                               &chain_futex);
     requeue_errno.store(rq < 0 ? errno : 0);
+    requeue_ret.store(rq);
     if (rq < 0) {
         /* Failure snapshot, key=value. errno 35 (EDEADLK) is the intended
          * poison per the owner-takes-chain-futex-first ordering; the dump

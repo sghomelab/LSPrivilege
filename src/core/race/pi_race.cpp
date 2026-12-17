@@ -36,6 +36,9 @@ bool ghostlock::race::PiRace::reset(
     route_status = route::RouteStatus{.code = route::ROUTE_RETRYABLE};
     requeue_errno.store(0, std::memory_order_relaxed);
     run_start_ms.store(0, std::memory_order_relaxed);
+    requeue_ret.store(0, std::memory_order_relaxed);
+    armed_target_word.store(0, std::memory_order_relaxed);
+    armed_chain_word.store(0, std::memory_order_relaxed);
     return true;
 }
 
