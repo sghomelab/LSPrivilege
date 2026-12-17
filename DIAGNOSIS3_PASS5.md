@@ -400,6 +400,10 @@ relative order; the only insertion points are the designed fail-closed cut
 
 ### 8.6 Stage-flow diagram (L-level: state + cleanup boundary)
 
+> Superseded by the authoritative diagram in `DIAGNOSIS5.md` §6.6
+> (pass6 adds the zero-page hard-reject class and the owner `chain_futex`
+> release to this flow).
+
 ```mermaid
 flowchart TD
     subgraph stages [backend run<M> stage sequence]
