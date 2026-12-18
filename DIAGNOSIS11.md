@@ -70,12 +70,30 @@ walk-visible whenever a pointer drifts (trial65 proved it does) and they
 carry **CANARIES** — except the byte-untouched exclusions below.
 
 **Byte-untouched exclusions** (multicast/TCP/legacy routes consume them;
-W1 words and the words[] table are out of scope by constraint):
-`[+0x100,+0x118)` (VALUE node both layout homes: buffer `0x100` and `0xF80`),
-buffer `[0xe80,0x1bc0)` (legacy header, fops, cred copy, W0 waiter,
-right/left nodes, fake task), buffer `[0x5800,0x6140)` (TCP fake task),
-buffer `[0x6800,0x6900)` (TCP cred copy). Canary fill runs BEFORE all
-stamps, so every stamped byte keeps its exact value.
+W1 words and the words[] table are out of scope by constraint). The fill
+protects the **exact stamp windows of both layouts** — so the true gaps
+between stamps DO get canaries (that is where C1 lives), and every stamped
+byte keeps its exact value (the fill runs first, the stamps win):
+
+| buffer window | content |
+|---|---|
+| `[0x100,0x118)` | VALUE node (TCP home) |
+| `[0xe80,0xea0)` | legacy lock header |
+| `[0xf80,0x11f0)` | fops table + cred copy + W0 waiter (select) |
+| `[0x1240,0x1280)` | right/left VALUE nodes |
+| `[0x1280,0x1bc0)` | fake task stamps (select) |
+| `[0x5800,0x6140)` | fake task stamps (TCP) |
+| `[0x6800,0x6900)` | cred copy (TCP) |
+
+**Canary holes are therefore layout-known and decode-visible**: in the select
+layout the page offsets `0x100..0x370` (fops/cred/W0 homes), `0x3C0..0xD40`
+(nodes + fake task), `0x4980..0x52C0` and `0x5980..0x5A80` and
+`0x7280..0x7298` (the other layout's homes, via the delta wrap) carry
+byte-untouched data instead of canaries; a fault at a hole offset is
+immediately recognizable as **not-C1** (it lands on stamped/other-layout
+bytes). Everything else — including the legacy-header tail
+`0x020..0x0FF`, the W0→nodes gap `0x370..0x3BF`, and `0xD40` onward
+outside the plant areas — is canary-filled.
 
 ## 3. Canary scheme
 
@@ -129,23 +147,48 @@ host-side estimate is in §6).
 | `BUG_ON(w->lock≠lock)` with our node's identity | **R2** wrong-context | re-derive the enclosing-lock assumption from source |
 | Same ambiguous user-VA fault, all canaries intact | New hypothesis — data in hand | the inventory shows what remains |
 
-## 6. Verification (gate record — filled by the runs)
+## 6. Verification (gate record)
 
-* host suite incl. the new `plant_canary_test` (inventory coverage:
-  every walk-visible offset is written-by-us or canaried; canary
-  fault-prediction uniqueness per field; the trigger critical-section
-  verifier's pure-contract vectors) and the pass6.5 tree-op simulation
-  re-run;
-* NDK cross-compile clean, `lint-tidy` = 3 baseline;
-* `cmp_disasm` vs `963513df`: gated attack-path functions shape-identical;
-  deltas decompose into canary-fill/inventory/critical-section;
-* CI workflow 456870031 dispatch → green (poll by RUN id);
-* measured re-read→arm delta: host-side estimate recorded; the device number
-  comes from the trial.
+* host suite **30/30** — the pass6.5 tree-op simulation re-runs green, plus
+  the new `plant_canary_test`: (a) inventory coverage — every walk-visible
+  offset is written-by-us or canary-filled; (b) canary fault-prediction —
+  each canary's fault VA is unique per field, non-canonical in both address
+  halves, and decodes to its offset (`fault & 0xFFFF`); (c) the
+  `[CRITICAL-BEGIN]/[CRITICAL-END]` region of `threads.cpp` is statically
+  checked to contain **no I/O call** (only the vDSO clock and the bare
+  `sched_setattr_raw`), with the buffered-stamp flush asserted after the
+  trigger; (d) one flipped canary is reported field-precisely
+  (`field=canary off=…`) — the PLANT_RECYCLED evidence path.
+* **Measured re-read cost (host estimate)**: the full two-chunk 64 KB
+  composite verify (header + node + whole canary surface) runs in
+  **≈29 µs** best-of-1000 on the host toolchain — the `reread_to_arm_us`
+  budget is 1 ms, so the host-side margin is ≈34×. The authoritative
+  device number arrives as `ARM_TIMING deposit_to_reread_us=…
+  reread_to_arm_us=… trigger_us=…` on the next trial.
+* NDK arm64 cross-compile: exit 0, zero warnings in touched TUs.
+* `lint-tidy`: **3 findings = baseline** (`utils.h:152`, `backend.cpp:598`,
+  `backend.cpp:661`).
+* `cmp_disasm` vs `963513df`: `owner_thread`, `waiter_thread`,
+  `do_kernel5_fake_lock_route`, `do_one_write` LAYOUT-SHIFT (shape-equal);
+  `consumer_thread` 507→647 and `run_main_route_threads` 692→695 reviewed as
+  **canary-fill/inventory/critical-section only** — exactly +2
+  `check_rt_mutex_plant` (the re-read), +3 `gl_log` (PLANT_RECYCLED/abort +
+  buffered stamp flush + ARM_TIMING), +1 `snprintf` (the buffered stamp),
+  +2 vDSO clocks, and spill/arg setup; **no mnemonic deletions** (no
+  behavior removed from the trigger path). Deposit stores and the words[]
+  table untouched (same invariants as pass6.5).
+* CI workflow 456870031: dispatched on the pushed head, polled by RUN id
+  (recorded with the delivery report).
 
 ## 7. Commits
 
-* this document (step 1: the inventory)
-* canary fill + probe extension (step 2)
-* atomic arm (step 3)
-* tests + gate record (steps 4-5)
+(branch `fix/pi-layout-5.10.236`, on top of `963513df`)
+
+* `41e2046d` — this document §1–§5 (verdict + inventory + schemes + contract)
+* `3a1fd0a6` — canary fill + composite plant verifier + field-precise probe
+  (step 2)
+* `184ddb3c` — atomic arm (step 3: `sched_setattr_raw`, PiRace stash fields,
+  the consumer's syscall-clean critical section + `ARM_TIMING`)
+* `b387396c` — gate tests (inventory coverage, canary fault-prediction,
+  critical-section static check, mutation detection)
+* this commit — §6 gate record (incl. the measured re-read cost)
