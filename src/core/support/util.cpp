@@ -209,15 +209,19 @@ namespace ghostlock::support {
         return ret;
     }
 
-    long sched_setattr_tid(int32_t tid, int32_t nice_value) {
+    long sched_setattr_raw(int32_t tid, int32_t nice_value) {
         kernel::local_sched_attr attr;
         memset(&attr, 0, sizeof(attr));
         attr.size = sizeof(attr);
         attr.sched_policy = 3; /* SCHED_BATCH — nice change triggers PI walk (pi=true) */
         attr.sched_nice = nice_value;
         errno = 0;
-        long ret = syscall(274, tid, &attr, 0);
-        /* pass6.3 R2: uniform post-call audit (the enter banner is the
+        return syscall(274, tid, &attr, 0);
+    }
+
+    long sched_setattr_tid(int32_t tid, int32_t nice_value) {
+        long ret = sched_setattr_raw(tid, nice_value);
+        /* pass6.4 R2: uniform post-call audit (the enter banner is the
          * consumer's trigger_diag, tag=sched_setattr). errno preserved. */
         {
             const int saved = errno;
@@ -438,6 +442,13 @@ namespace ghostlock::support {
         for (size_t chunk = 0; chunk < kernel::SKB_SEND_SIZE; chunk += kernel::ORDER3_SIZE) {
             unsigned char *p = skb_buf() + chunk + chunk_bias;
 
+            /* pass6.6 (DIAGNOSIS11 §3): canary-fill every unowned 8-byte
+             * word of the chunk FIRST - the stamps and the pass6.5 plant
+             * below write afterwards and win over any overlap, so the
+             * byte-untouched routes keep their exact bytes. */
+            memory::fill_plant_canaries(
+                    {reinterpret_cast<std::byte *>(p), kernel::ORDER3_SIZE},
+                    payload_delta);
             /* pass6.5 (DIAGNOSIS10 §3): walk-safe fake rt_mutex plant. The
              * PI walk dequeues through a fake lock whose header must be a
              * coherent rt_mutex: wait_lock=0 (qspinlock unlocked), a
