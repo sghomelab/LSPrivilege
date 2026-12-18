@@ -8,12 +8,14 @@
  *     either payload layout (select/compact and TCP fallback). */
 #include "attack/write_guard.hpp"
 #include "kernel/target_constants.hpp"
+#include "memory/payload_builder.h"
 
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <utility>
 #include <vector>
 
 using namespace ghostlock;
@@ -241,131 +243,217 @@ namespace {
 /* Zeroess invariant: with either layout's stamps materialized in the payload
  * image, every source window of the 44-slot run reads zero (and the union of
  * both layouts too). */
-static void test_slot_zeroess_invariant() {
-    for (int layout = 0; layout < 3; layout++) {
+/* pass6.5: the slot window carries the planted rt_mutex header - the
+ * invariant is now "matches the plant", checked per layout (the plant is
+ * delta-specific) with the layout stamps present (collision guard). */
+static void test_slot_plant_invariant() {
+    constexpr std::uintptr_t base = 0x12340000;
+    const std::pair<long long, const char *> layouts[2] = {
+        {attack::kPayloadDeltaSelect, "select"},
+        {attack::kPayloadDeltaTcp, "tcp"},
+    };
+    for (const auto &layout : layouts) {
+        const long long delta = layout.first;
         std::vector<unsigned char> buf(kPayloadBytes, 0);
-        if (layout == 0 || layout == 2) {
+        if (delta == attack::kPayloadDeltaSelect) {
             mark_stamps(buf.data(), kSelectBufferStamps,
                         std::size(kSelectBufferStamps));
-        }
-        if (layout == 1 || layout == 2) {
+        } else {
             mark_stamps(buf.data(), kTcpBufferStamps,
                         std::size(kTcpBufferStamps));
         }
+        /* mirror the planter: headers at every slot window, nodes at the node
+         * area, at the active delta, both chunk copies */
+        for (std::uint32_t i = 0; i < attack::kSprayLockSlotRotation; i++) {
+            const std::uintptr_t slot = attack::spray_lock_slot(base, i);
+            const std::uintptr_t node = attack::rt_mutex_node_va(base, i);
+            unsigned char hdr[attack::kRtMutexHeaderSize];
+            unsigned char nd[attack::kRtMutexNodeSize];
+            const memory::RtMutexHeaderSpec hs{node, 0};
+            const memory::RtMutexWaiterSpec ns{
+                    node, slot, base + 0x400000, 140};
+            assert(memory::build_rt_mutex_header(
+                    {reinterpret_cast<std::byte *>(hdr), sizeof hdr}, hs));
+            assert(memory::build_rt_mutex_waiter_node(
+                    {reinterpret_cast<std::byte *>(nd), sizeof nd}, ns));
+            for (std::size_t c = 0; c < attack::kPayloadChunks; c++) {
+                const auto at = [&](std::uintptr_t off) {
+                    const long long b = static_cast<long long>(off) - delta +
+                                        static_cast<long long>(
+                                                c * attack::kPayloadChunkSize);
+                    assert(b >= 0 &&
+                           static_cast<std::size_t>(b) + 0x50 <= buf.size());
+                    return static_cast<std::size_t>(b);
+                };
+                std::memcpy(buf.data() + at(slot - base), hdr, sizeof hdr);
+                std::memcpy(buf.data() + at(node - base), nd, sizeof nd);
+            }
+        }
+        /* every slot window and node span matches the plant exactly */
         for (std::uint32_t i = 0; i < 44; i++) {
-            const std::uintptr_t slot_off =
-                    attack::spray_lock_slot(0, i); /* page_base 0 -> offset */
-            assert(attack::slot_window_first_nonzero(buf.data(), buf.size(),
-                                                      slot_off) ==
+            const std::uintptr_t slot = attack::spray_lock_slot(base, i);
+            const std::uintptr_t node = attack::rt_mutex_node_va(base, i);
+            unsigned char hdr[attack::kRtMutexHeaderSize];
+            unsigned char nd[attack::kRtMutexNodeSize];
+            const memory::RtMutexHeaderSpec hs{node, 0};
+            const memory::RtMutexWaiterSpec ns{
+                    node, slot, base + 0x400000, 140};
+            (void) memory::build_rt_mutex_header(
+                    {reinterpret_cast<std::byte *>(hdr), sizeof hdr}, hs);
+            (void) memory::build_rt_mutex_waiter_node(
+                    {reinterpret_cast<std::byte *>(nd), sizeof nd}, ns);
+            assert(attack::source_window_first_mismatch(
+                           buf.data(), buf.size(), delta, slot - base,
+                           attack::kSprayLockSlotStride, hdr, sizeof hdr) ==
                    attack::kSlotZeroOk);
+            assert(attack::source_window_first_mismatch(
+                           buf.data(), buf.size(), delta, node - base,
+                           sizeof nd, nd, sizeof nd) == attack::kSlotZeroOk);
+        }
+        /* an unplanted window (offset 0: the legacy header area) must NOT
+         * match a slot header - the check is not vacuous */
+        {
+            unsigned char hdr[attack::kRtMutexHeaderSize] = {0};
+            hdr[0] = 0x11;
+            assert(attack::source_window_first_mismatch(
+                           buf.data(), buf.size(), delta, 0, 0x40, hdr,
+                           sizeof hdr) != attack::kSlotZeroOk);
+        }
+        /* a single flipped plant byte is detected at its offset */
+        {
+            const std::size_t at =
+                    static_cast<std::size_t>(static_cast<long long>(
+                            attack::spray_lock_slot(base, 3) - base) -
+                                             delta);
+            buf[at + 0x08] ^= 0x01;
+            unsigned char hdr[attack::kRtMutexHeaderSize];
+            const memory::RtMutexHeaderSpec hs{
+                    attack::rt_mutex_node_va(base, 3), 0};
+            (void) memory::build_rt_mutex_header(
+                    {reinterpret_cast<std::byte *>(hdr), sizeof hdr}, hs);
+            assert(attack::source_window_first_mismatch(
+                           buf.data(), buf.size(), delta,
+                           attack::spray_lock_slot(base, 3) - base,
+                           attack::kSprayLockSlotStride, hdr, sizeof hdr) == 8);
+            buf[at + 0x08] ^= 0x01;
         }
     }
 }
 
 /* Check logic: detection + off, rotation to the next fresh slot, bounded
- * abort, unmapped-window and empty-draw fail-closed paths. */
+ * abort, unmapped-window and empty-draw fail-closed paths. The window check
+ * is injected (pass6.5: the route supplies the plant-match scanner). */
 static void test_slot_zerocheck_logic() {
     constexpr std::uintptr_t base = 0x12340000;
-    std::vector<unsigned char> buf(kPayloadBytes, 0);
 
     /* Clean payload: first drawn slot passes, exactly one attempt. */
     {
         std::uint32_t cursor = 0;
         std::size_t rejects = 0;
         const auto pick = attack::pick_lock_slot(
-            base, [&]() { return attack::spray_lock_slot(base, cursor++); },
+            [&]() { return attack::spray_lock_slot(base, cursor++); },
+            [&](std::uintptr_t) { return attack::kSlotZeroOk; },
             [&](std::uintptr_t, std::size_t) { rejects++; },
-            buf.data(), buf.size(), 4);
+            4);
         assert(pick.ok);
         assert(pick.slot == attack::spray_lock_slot(base, 0));
         assert(pick.attempts == 1);
         assert(rejects == 0);
     }
 
-    /* A planted nonzero byte at slot-relative k in slot 0's select-delta
-     * window: reported off=k, and the next fresh slot (rotation) wins. */
+    /* A dirty slot 0 (planted byte at slot-relative k): reported off=k, and
+     * the next fresh slot (rotation) wins. */
     {
-        const std::uintptr_t slot0_off = attack::spray_lock_slot(0, 0);
         const std::size_t planted_off = 0x11;
-        buf[slot0_off + 0xe80 + planted_off] = 0x01;
         std::uint32_t cursor = 0;
         std::size_t rejects = 0;
         std::size_t reported_off = attack::kSlotZeroOk;
         const auto pick = attack::pick_lock_slot(
-            base, [&]() { return attack::spray_lock_slot(base, cursor++); },
+            [&]() { return attack::spray_lock_slot(base, cursor++); },
+            [&](std::uintptr_t slot) {
+                return slot == attack::spray_lock_slot(base, 0) ? planted_off
+                                                                : attack::kSlotZeroOk;
+            },
             [&](std::uintptr_t slot, std::size_t bad_off) {
                 rejects++;
                 reported_off = bad_off;
                 assert(slot == attack::spray_lock_slot(base, 0));
             },
-            buf.data(), buf.size(), 4);
+            4);
         assert(pick.ok);
         assert(pick.slot == attack::spray_lock_slot(base, 1));
         assert(pick.attempts == 2);
         assert(rejects == 1);
         assert(reported_off == planted_off);
         assert(pick.bad_off == planted_off);
-        buf[slot0_off + 0xe80 + planted_off] = 0;
     }
 
-    /* All four slots dirty (one byte each, in a different window per slot):
-     * bounded attempts, ok=false, every rejection reported. */
+    /* All four slots dirty: bounded attempts, ok=false, every rejection
+     * reported. */
     {
-        for (std::uint32_t i = 0; i < 4; i++) {
-            const std::uintptr_t off = attack::spray_lock_slot(0, i);
-            const std::size_t win = (i % 2) ? 0x00 : 0xe80; /* delta windows */
-            buf[off + win + 3] = 0xff;
-        }
         std::uint32_t cursor = 0;
         std::size_t rejects = 0;
         const auto pick = attack::pick_lock_slot(
-            base, [&]() { return attack::spray_lock_slot(base, cursor++); },
+            [&]() { return attack::spray_lock_slot(base, cursor++); },
+            [&](std::uintptr_t) { return std::size_t{3}; },
             [&](std::uintptr_t, std::size_t) { rejects++; },
-            buf.data(), buf.size(), 4);
+            4);
         assert(!pick.ok);
         assert(pick.slot == 0);
         assert(pick.attempts == 4);
         assert(rejects == 4);
         assert(pick.bad_off == 3);
-        for (std::uint32_t i = 0; i < 4; i++) {
-            const std::uintptr_t off = attack::spray_lock_slot(0, i);
-            buf[off + ((i % 2) ? 0x00 : 0xe80) + 3] = 0;
-        }
     }
 
     /* A window outside the payload buffer fails closed (unmapped). */
-    assert(attack::slot_window_first_nonzero(buf.data(), 0x100,
-                                             attack::spray_lock_slot(0, 0)) ==
-           attack::kSlotZeroUnknown);
-    assert(attack::slot_window_first_nonzero(nullptr, kPayloadBytes, 0x2000) ==
-           attack::kSlotZeroUnknown);
+    {
+        std::vector<unsigned char> small(0x100, 0);
+        unsigned char exp[attack::kRtMutexHeaderSize] = {0};
+        assert(attack::source_window_first_mismatch(
+                       small.data(), small.size(), attack::kPayloadDeltaSelect,
+                       attack::spray_lock_slot(0, 0),
+                       attack::kSprayLockSlotStride, exp, sizeof exp) ==
+               attack::kSlotZeroUnknown);
+        assert(attack::source_window_first_mismatch(
+                       nullptr, kPayloadBytes, attack::kPayloadDeltaSelect,
+                       0x2000, 0x40, exp, sizeof exp) ==
+               attack::kSlotZeroUnknown);
+    }
 
     /* A draw failure (slot 0) aborts without proceeding. */
     {
         std::size_t rejects = 0;
         const auto pick = attack::pick_lock_slot(
-            base, []() -> std::uintptr_t { return 0; },
+            []() -> std::uintptr_t { return 0; },
+            [&](std::uintptr_t) { return attack::kSlotZeroOk; },
             [&](std::uintptr_t, std::size_t) { rejects++; },
-            buf.data(), buf.size(), 4);
+            4);
         assert(!pick.ok);
         assert(pick.attempts == 0);
         assert(pick.bad_off == attack::kSlotZeroUnknown);
         assert(rejects == 0);
     }
 
-    /* Pure scan basics. */
+    /* Pure scan basics (window match + zero scan). */
     {
         const unsigned char clean[4] = {0, 0, 0, 0};
         assert(attack::slot_region_first_nonzero(clean, 4) == attack::kSlotZeroOk);
         const unsigned char dirty[4] = {0, 0, 7, 0};
         assert(attack::slot_region_first_nonzero(dirty, 4) == 2);
+        unsigned char exp[4] = {1, 0, 0, 0};
+        assert(attack::slot_window_first_mismatch(clean, 4, exp, 1) == 0);
+        const unsigned char planted[4] = {1, 0, 0, 0};
+        assert(attack::slot_window_first_mismatch(planted, 4, exp, 1) ==
+               attack::kSlotZeroOk);
+        const unsigned char dirty_tail[4] = {1, 0, 2, 0};
+        assert(attack::slot_window_first_mismatch(dirty_tail, 4, exp, 1) == 2);
     }
 }
 
 int32_t main() {
     test_zero_page_hard_reject();
     test_eviction_layout();
-    test_slot_zeroess_invariant();
+    test_slot_plant_invariant();
     test_slot_zerocheck_logic();
     return 0;
 }

