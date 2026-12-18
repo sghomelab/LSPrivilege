@@ -42,6 +42,10 @@ bool ghostlock::race::PiRace::reset(
     armed_lock_slot.store(0, std::memory_order_relaxed);
     armed_lock_node.store(0, std::memory_order_relaxed);
     armed_deposit_us.store(0, std::memory_order_relaxed);
+    /* arm_id is intentionally NOT reset here: it is the per-run monotonic arm
+     * correlation key (DIAGNOSIS13 §3), so a multi-route trace stays
+     * unambiguous. requeue_issued_us is per-route. */
+    requeue_issued_us.store(0, std::memory_order_relaxed);
     return true;
 }
 

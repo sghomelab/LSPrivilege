@@ -386,6 +386,20 @@ namespace ghostlock::memory {
         return n;
     }
 
+    std::uint64_t rt_mutex_plant_rb_leftmost(
+            std::span<const std::byte> chunk, const RtMutexPlantSpec &spec,
+            bool *valid) noexcept {
+        if (valid != nullptr) *valid = false;
+        if (chunk.size() < kRtMutexChunkMask) return 0;
+        const std::size_t lock_off =
+                plant_buf_off(spec.lock_va - spec.page_base, spec.payload_delta);
+        if (lock_off + 0x18 > chunk.size()) return 0;
+        std::uint64_t v = 0;
+        std::memcpy(&v, chunk.data() + lock_off + 0x10, 8);
+        if (valid != nullptr) *valid = true;
+        return v;
+    }
+
     int32_t payload_builder_fixed_vector_test(void) {
         static const struct {
             uintptr_t target;

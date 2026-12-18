@@ -65,12 +65,22 @@ namespace ghostlock::race {
         if (s.requeue_errno != kRequeueArmedErrno) {
             return {false, "requeue-not-armed", false};
         }
-        /* pass6.7 R1 (the requeue-state precondition): the requeue is the
-         * last kernel-side walk of our page; the trigger must follow while
-         * that chain state is still the settled one. */
-        if (s.owner_chain_done == 0) {
-            return {false, "owner-chain-not-done", false};
-        }
+        /* pass6.8 (DIAGNOSIS13 §2): the pass6.7 R1 owner_chain_done==1 gate
+         * is REMOVED - it is a false-positive machine. Every healthy arm in
+         * history (S1 W1-verified, S3, S4) fired with owner_chain_done==0;
+         * owner_chain_done==1 has NEVER occurred at arm time. Mechanism: the
+         * owner thread stores owner_chain_done (threads.cpp owner_thread)
+         * only after its FUTEX_LOCK_PI on chain_futex returns, which cannot
+         * happen until the waiter releases chain_futex (threads.cpp
+         * waiter_thread: route_done.store(1) THEN FUTEX_UNLOCK_PI). So
+         * owner_chain_done==1 is mutually exclusive with route_done==0, the
+         * parked state this very function requires above - the gate aborted
+         * EVERY healthy arm. Same failure mode as the pass6.3 word-identity
+         * check (DIAGNOSIS9 §guard): a field that legitimately mutates DURING
+         * PI chain processing is not a settled-signal. No substitute gate: the
+         * chain is mid-processing at arm time BY DESIGN (that IS the write
+         * mechanism), so there is no chain-settled signal that is 1 on healthy
+         * arms. Drop the gate; rely on the proven contract below. */
         /* pass6.7 R2 (the tightest arm window): one armed walk per slot -
          * the walk's own requeue mutates the tree, so a second walk is pure
          * exposure with no write left to deliver. */
@@ -112,6 +122,50 @@ namespace ghostlock::race {
                 s.owner_chain_done, s.consumer_inflight,
                 static_cast<long long>(s.deposit_age_us), s.walk_done,
                 guard_token != nullptr ? guard_token : "?");
+        if (n <= 0) return 0;
+        return static_cast<std::size_t>(n) < cap
+                       ? static_cast<std::size_t>(n)
+                       : cap - 1;
+    }
+
+    /* pass6.8 (DIAGNOSIS13 §3): the arm-decision table. ONE line = the whole
+     * decision, healthy or not: every live precondition as name=value:PASS/FAIL,
+     * the removed owner_chain_done gate reported as REFUTED(ignored) (so the
+     * trace shows it was present but intentionally NOT gating), and the guard's
+     * authoritative verdict. Logged on PASS (all :PASS) and on FAIL (the
+     * failing field shows :FAIL). Replaces the old bare `reason=` abort. Pure
+     * predicate + formatter so it is host-testable. */
+    [[nodiscard]] inline std::size_t trigger_guard_decision_line(
+            char *out, std::size_t cap, int32_t arm_id, int32_t attempt,
+            const TriggerGuardState &s) noexcept {
+        if (out == nullptr || cap == 0) return 0;
+        const auto pf = [](bool pass) { return pass ? "PASS" : "FAIL"; };
+        const bool parked_pass = (s.waiter_waiting != 0);
+        const bool route_pass = (s.route_done == 0);
+        const bool requeue_pass = (s.requeue_errno == kRequeueArmedErrno);
+        const bool fresh_pass =
+                (s.deposit_age_us >= 0 && s.deposit_age_us <= kMaxDepositToArmUs);
+        const bool walk_pass = (s.walk_done == 0);
+        const TriggerGuardVerdict v = trigger_guard_check(s);
+        char verdict[64];
+        if (v.ok) {
+            snprintf(verdict, sizeof(verdict), "%s",
+                     v.bypassed ? "bypass" : "pass");
+        } else {
+            snprintf(verdict, sizeof(verdict), "abort:%s", v.reason);
+        }
+        const int n = snprintf(
+                out, cap,
+                "GUARD arm_id=%d attempt=%d parked=%d:%s route_done=%d:%s "
+                "requeue_errno=%d:%s deposit_age_us=%lld:%s walk_done=%d:%s "
+                "owner_chain_done=%d:REFUTED(ignored) verdict=%s\n",
+                arm_id, attempt,
+                parked_pass ? 1 : 0, pf(parked_pass),
+                s.route_done, pf(route_pass),
+                s.requeue_errno, pf(requeue_pass),
+                static_cast<long long>(s.deposit_age_us), pf(fresh_pass),
+                s.walk_done, pf(walk_pass),
+                s.owner_chain_done, verdict);
         if (n <= 0) return 0;
         return static_cast<std::size_t>(n) < cap
                        ? static_cast<std::size_t>(n)

@@ -109,6 +109,13 @@ namespace ghostlock::race {
         std::atomic<std::uintptr_t> armed_lock_slot;
         std::atomic<std::uintptr_t> armed_lock_node;
         std::atomic<int64_t> armed_deposit_us;
+        /* pass6.8 (DIAGNOSIS13 §3): arm_id is a monotonic per-run arm counter
+         * (NOT reset per route) so every arm-decision / fire / outcome line in a
+         * multi-route trace is unambiguous; requeue_issued_us (reset per route)
+         * lets the owner timeline report the requeue->owner_chain_done delta
+         * (the pass6.7-gate refutation). */
+        std::atomic<int32_t> arm_id;
+        std::atomic<int64_t> requeue_issued_us;
 
     private:
         [[nodiscard]] int32_t abort_startup() noexcept;

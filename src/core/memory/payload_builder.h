@@ -188,6 +188,16 @@ namespace ghostlock::memory {
     [[nodiscard]] RtMutexPlantCheck check_rt_mutex_plant(
             std::span<const std::byte> chunk,
             const RtMutexPlantSpec &spec) noexcept;
+
+    /* pass6.8 (DIAGNOSIS13 §3): read the planted rb_leftmost word (lock header
+     * +0x10) from one chunk - the on-device substitute for the kernel-read we
+     * do not have. Returns the word and sets *valid=false when the lock window
+     * falls outside the chunk. The pass6.7 empty-cache contract is
+     * rb_leftmost == 0; a non-zero value on a canary-OK page is the
+     * dangle/foreign signal to catch BEFORE the walk. */
+    [[nodiscard]] std::uint64_t rt_mutex_plant_rb_leftmost(
+            std::span<const std::byte> chunk, const RtMutexPlantSpec &spec,
+            bool *valid) noexcept;
 } // namespace ghostlock::memory
 
 namespace ghostlock::memory {
