@@ -201,20 +201,52 @@ plant data and **do not enter the guard comparison set**; `CHAINSTATE` keeps
 its `expect_*`/`cur_*` futex words only. The plant verdict is a separate line
 (`STAGE:RTMXHDR` / `PLANT_RECYCLED`), never a guard input.
 
-## 6. Verification (filled by the gate runs)
+## 6. Verification
 
-* host: single-node tree-op simulation per the verified `lib/rbtree.c`
-  semantics (`rt_mutex_plant_test`) — insert into the planted tree, the
-  erase primitive's exact two writes + no fixup path, BUG_ON invariant,
-  [9] no-wake outcome, and the plant/verify mismatch vectors;
-* NDK arm64 clean (CI is the compile gate — no local toolchain in this
-  sandbox), lint baseline, `cmp_disasm` reviewed;
-* compact PI route only — multicast/TCP/other routes untouched apart from the
-  legacy page-base header (whose consumers keep identical lock semantics).
+* host: **29/29** including the new `rt_mutex_plant_test` — the single-node
+  tree-op simulation per the verified `lib/rbtree.c` semantics over a
+  bounds-checked byte image: BUG_ON invariant, the erase primitive's exact
+  two writes + case-2 `rebalance=NULL` (family C proof: no access outside
+  {node, VALUE slots, target, deposit}), the re-insert's black-parent break
+  (family B proof: no rebalance, no NULL/garbage parent deref) with
+  `rb_leftmost` untouched (the [9] wake is skipped), RB_EMPTY_NODE pi_tree
+  early-out, and an idempotent fresh-plant second walk. `write_guard_test`
+  vectors updated to the plant-MATCH contract (both layouts with their stamp
+  maps, collision guard, detection at the exact byte offset, pick rotation +
+  bounded abort unchanged).
+* NDK arm64 (local toolchain present): exit 0, zero warnings in touched TUs
+  (CI workflow 456870031 is the authoritative compile gate).
+* `lint-tidy`: **3 findings = baseline** (unchanged lines).
+* `cmp_disasm` vs `fb3c22d9` (final binary): the six gated attack-path
+  functions (`owner_thread`, `waiter_thread`, `consumer_thread`,
+  `run_main_route_threads`, `do_kernel5_fake_lock_route`, `do_one_write`) are
+  **LAYOUT-SHIFT = shape-identical** (only annotated address operands differ);
+  the MISSING multicast workers are absent in both builds (LTO parity). The
+  changed functions live outside the gate list and were reviewed by mnemonic
+  multiset + deposit-store counts:
+  * `select_stack_build_fdsets` 991→1905 insns, **deposit stores 2→2** —
+    the growth is exactly the plant-match scan (`ldrb` +205, `cbz/cbnz` +170
+    loop branches), the expected-image building (`str` +7) and 6 new log
+    calls (`bl` +6: PLANT_RECYCLED/RTMXHDR/zerocheck lines); the words[]
+    table, the deposit loop and the W1 flip values are untouched;
+  * `prepare_kernel_page` 2716→2711 insns — the legacy 4-stamp header write
+    and the 64-slot plant loop replace the old inline zero stamps
+    (spill/reg-allocation reshuffles only: `bl` 295→295);
+  * `prepare_good_kernel_page` unchanged size (inlining reshuffle only).
+* Constraint check "no behavior change outside the compact PI route": the
+  multicast/TCP consumers' lock semantics are byte-equivalent (the legacy
+  page-base header points at the W0 waiter whose `+0x38 = fake_lock`
+  satisfies the BUG_ON; their erase paths hit the same confined cases); the
+  deposit words, slot rotation/budget and the trigger guard are untouched.
 
 ## 7. Commits
 
-* this document (step 1)
-* header writer + wiring (step 2)
-* integrity probe (step 3)
-* trace/banner updates + host tests (step 4)
+(branch `fix/pi-layout-5.10.236`, on top of `fb3c22d9`)
+
+* `a3adf094` — this document §1–§5 (verdict + source derivations)
+* `98bf1147` — header writer + wiring + integrity probe (payload_builder,
+  write_guard plant-match API, util.cpp planter, select_stack_route probe +
+  STAGE:RTMXHDR banner)
+* `28c6151f` — host gate test (`rt_mutex_plant_test`) + updated
+  `write_guard_test` vectors
+* this commit — §6 gate record (incl. the `cmp_disasm` review note)
