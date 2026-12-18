@@ -1,0 +1,151 @@
+# Pass 6.6 — canary inventory + atomic arm ("discriminate, don't guess")
+
+## 1. Trial65 verdict (evidence, not re-litigated)
+
+All source-side gates passed on the fatal attempt: slot zerocheck ok,
+`STAGE:RTMXHDR plant_page=ffffff8804fd2000 root=leftmost=ffffff8804fd3a00
+owner=0 wait_lock=0`, `PLANT_RECYCLED` never fired, all deposit_checks allow.
+Last durable line: `trigger_diag tag=sched_setattr … requeue_errno=35
+pi_blocked_on=1 elapsed_ms=1333`. Bugreport65:
+
+* T28288: Oops @ **user VA** 0x5ce0802348; `pc=rt_mutex_adjust_prio_chain+0x3f0`;
+  faulting `LDR x9,[x8,#0x38]` (`waiter->lock`); x8=0x5ce0802310 (user VA);
+  **x27=x24=ffffff8804fd2000 = the exact plant_page**.
+* T24918: same `+0x38` shape, different user VA.
+* Minidump #12: `BUG_ON(w->lock != lock)` (rtmutex_common.h:60).
+
+Three live readings: **C1** coverage gap (the walk consumed a page field we
+never wrote), **R1** landing miss/recycle (page contents replaced between our
+last user-space read and kernel consumption), **R2** wrong-context reach (our
+node reached from a different enclosing lock). Pass 6.6 makes the next trial
+separate them mechanically.
+
+## 2. Walk-visible field inventory (android12-5.10, file:line cited)
+
+Source set (fetched to `/tmp/gl-path2/aosp-hdrs/`):
+`rtmutex.c`, `rtmutex.h`, `rtmutex_common.h`, `rbtree.h`,
+`rbtree_augmented.h`, `lib/rbtree.c`. Non-debug layout confirmed by the
+device oops offsets (DIAGNOSIS10 §2).
+
+### 2.1 Fake rt_mutex header (the lock: slot `page+0x2000+0x40i`, or the
+legacy page base for multicast/TCP/fallback)
+
+| off | field | accessed by (file:line) | written by us | canary |
+|-----|-------|--------------------------|---------------|--------|
+| +0x00 | `wait_lock` | trylock read+write `rtmutex.c:585`; unlock write `rtmutex.c:705` | **0** (qspinlock unlocked) | no |
+| +0x08 | `waiters.rb_root.rb_node` | enqueue descent `rtmutex.c:272-291`; `rb_link_node` write `rbtree.h:69-76`; erase root-write `rbtree_augmented.h:169-180` | **node ptr** | no |
+| +0x10 | `waiters.rb_leftmost` | `rt_mutex_top_waiter` ×3 (`rtmutex_common.h:53-62`; `rtmutex.c:660`, `rtmutex.c:697-704`); `rb_erase_cached` check+write `rbtree.h:144-149` | **node ptr** | no |
+| +0x18 | `owner` | `rt_mutex_owner` `rtmutex_common.h:108` at `rtmutex.c:624`, `rtmutex.c:697` ([6]/[9]) | **0** ([9] clean exit) | no |
+| +0x20..+0x3F | slot tail | UNKNOWN-ACCESS (conservative: no confirmed access in any path) | no | **CANARY** |
+
+### 2.2 Planted node (`page+0x3A00+0x50i`)
+
+| off | field | accessed by | written by us | canary |
+|-----|-------|-------------|---------------|--------|
+| +0x00 | `tree_entry.__rb_parent_color` | `RB_EMPTY_NODE` `rtmutex.c:297`; erase `rbtree_augmented.h:225`; insert `rb_red_parent` `rbtree.c:74-77`; `rb_link_node` write | **1** (NULL\|RB_BLACK) | no |
+| +0x08 | `rb_right` | erase `rbtree_augmented.h:203`; enqueue link read `rtmutex.c:272-289` | **0** | no |
+| +0x10 | `rb_left` | erase `rbtree_augmented.h:204`; enqueue link read | **0** | no |
+| +0x18 | `pi_tree.__rb_parent_color` | `RB_EMPTY_NODE` in `rt_mutex_dequeue_pi` `rtmutex.c:328-336` ([11] path — unreachable with owner=0; conservative) | **self-parent** (RB_CLEAR_NODE) | no |
+| +0x20/+0x28 | `pi_tree` children | [11] `rt_mutex_enqueue_pi` descent `rtmutex.c:305-326` (conservative) | **0** | no |
+| +0x30 | `task` | [9] `wake_up_process(rt_mutex_top_waiter(lock)->task)` `rtmutex.c:704` | **init_task alias** | no |
+| +0x38 | `lock` | `BUG_ON` `rtmutex_common.h:60`; `[3]` `rtmutex.c:537`; `[4]` `rtmutex.c:579` | **slot VA** | no |
+| +0x40 | `prio` | `rt_mutex_waiter_less/equal` `rtmutex.c:234-268`, `[3]` `rtmutex.c:569` | **140** | no |
+| +0x48 | `deadline` | `rt_mutex_waiter_less/equal` deadline branch (only under `dl_prio`; conservative) | **0** | no |
+
+### 2.3 VALUE node (`page+0x100`, the erase's parent/scratch) + neighbors
+
+| off | field | accessed by | written by us | canary |
+|-----|-------|-------------|---------------|--------|
+| +0x00 | `__rb_parent_color` | conservative (fixup parent walk `rbtree.c` `____rb_erase_color` — unreachable: case 2 returns `rebalance=NULL` `rbtree_augmented.h:225-231`) | **0** | no (byte-untouched) |
+| +0x08 | `rb_right` | erase **write** `*(VALUE+8)=TARGET` (`rbtree_augmented.h:169-180` `__rb_change_child`) | **primitive scratch** (mutated at walk time by design) | no |
+| +0x10 | `rb_left` | `__rb_change_child` compare read `rbtree_augmented.h:171` | **0** | no |
+
+### 2.4 Adjacent / unowned span (the C1 surface)
+
+Every other 8-byte-aligned word of the planted page chunk is **unowned**:
+the legacy-header tail, the VALUE→W0 gap, the W0→nodes gap, the fake-task
+interior gaps, the fake-task→slots gap, the slot tails, the slots→nodes gap
+and the nodes→chunk-end gap. Per the conservative rule these are
+walk-visible whenever a pointer drifts (trial65 proved it does) and they
+carry **CANARIES** — except the byte-untouched exclusions below.
+
+**Byte-untouched exclusions** (multicast/TCP/legacy routes consume them;
+W1 words and the words[] table are out of scope by constraint):
+`[+0x100,+0x118)` (VALUE node both layout homes: buffer `0x100` and `0xF80`),
+buffer `[0xe80,0x1bc0)` (legacy header, fops, cred copy, W0 waiter,
+right/left nodes, fake task), buffer `[0x5800,0x6140)` (TCP fake task),
+buffer `[0x6800,0x6900)` (TCP cred copy). Canary fill runs BEFORE all
+stamps, so every stamped byte keeps its exact value.
+
+## 3. Canary scheme
+
+```
+canary(page_offset) = 0xCA66_0000_0000_0000 | (page_offset & 0xFFFF)
+```
+
+* **Non-canonical kernel pointer** (bits 63:48 ≠ 0xffff) ⇒ a walk consuming
+  one faults immediately; **outside every user VA range** (0xCA66… ≫ the
+  39-bit user ceiling 0x80_0000_0000 and the 48-bit ceiling) ⇒ a canary
+  fault is never confused with a real user-VA fault (trial65's ambiguity).
+* **Unique per field**: `fault_addr & 0xFFFF` is the page-relative 8-byte
+  offset of the consumed word ⇒ field identification is arithmetic.
+* Fill rule: every 8-byte word of each buffer chunk outside the §2.4
+  exclusions gets `canary(page_off)`, written BEFORE the existing stamps and
+  the pass6.5 plant (stamps win over canaries; the plant windows keep their
+  headers + node images, their tails carry canaries).
+* The pass6.5 `PLANT_RECYCLED` probe and the new trigger-time re-read both
+  verify the canary words against `canary(off)` — a mutated canary is
+  **field-precise recycle evidence**. Canaries are static plant data and do
+  NOT enter the pass6.4 guard comparison set (same rule as the pass6.5
+  header fields).
+
+## 4. Atomic arm (the deposit→trigger window)
+
+Trial65 left 1333 ms unmonitored between deposit and trigger. The consumer's
+trigger path becomes one uninterrupted critical section:
+
+```
+[re-read: slot header + node + legacy header + ALL canaries vs expected]
+        -> [zerocheck: the slot window match, same compare]      (pure memcmp)
+        -> [stamp: trigger_diag + ARM_TIMING built into stack buffers]  (snprintf)
+        -> t_arm = clock_gettime                                   (vDSO)
+        -> sched_setattr syscall                                   (THE only syscall)
+-> after: flush trigger_diag (enter), SYSPOST, ARM_TIMING
+```
+
+No logging I/O, no futex ops, no sleeps inside the window; `clock_gettime`
+is vDSO (not a syscall). `ARM_TIMING deposit_to_reread_us=… reread_to_arm_us=…`
+reports both deltas separately (measured on device at the next trial; the
+host-side estimate is in §6).
+
+## 5. Outcome-decode contract (next trial — mechanical, no hypothesis churn)
+
+| Signature | Verdict | Next action |
+|---|---|---|
+| Clean chain exit (root, uid=0) | DONE | — |
+| Fault at canary-derived VA (`field = fault & 0xFFFF`) | **C1** coverage gap, exact field | pass6.7: write that field (likely 1-pass fix) |
+| `PLANT_RECYCLED` on a canary field | **R1** recycle, field-precise | window analysis: what ran between plant and that field's last touch |
+| Walk base ≠ `plant_page`, plant intact in final user read | **R1** derivation miss (wrong page) | pass6.7: direction-4 deterministic slide_scan/heap.base pinning |
+| `BUG_ON(w->lock≠lock)` with our node's identity | **R2** wrong-context | re-derive the enclosing-lock assumption from source |
+| Same ambiguous user-VA fault, all canaries intact | New hypothesis — data in hand | the inventory shows what remains |
+
+## 6. Verification (gate record — filled by the runs)
+
+* host suite incl. the new `plant_canary_test` (inventory coverage:
+  every walk-visible offset is written-by-us or canaried; canary
+  fault-prediction uniqueness per field; the trigger critical-section
+  verifier's pure-contract vectors) and the pass6.5 tree-op simulation
+  re-run;
+* NDK cross-compile clean, `lint-tidy` = 3 baseline;
+* `cmp_disasm` vs `963513df`: gated attack-path functions shape-identical;
+  deltas decompose into canary-fill/inventory/critical-section;
+* CI workflow 456870031 dispatch → green (poll by RUN id);
+* measured re-read→arm delta: host-side estimate recorded; the device number
+  comes from the trial.
+
+## 7. Commits
+
+* this document (step 1: the inventory)
+* canary fill + probe extension (step 2)
+* atomic arm (step 3)
+* tests + gate record (steps 4-5)
