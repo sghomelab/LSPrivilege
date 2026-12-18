@@ -83,9 +83,24 @@ namespace ghostlock::memory {
         uint32_t prio = 0;          /* == deposit prio => insert right => no wake */
     };
 
+    /* pass6.7 (DIAGNOSIS12 §4): the sentinel node's prio. The real walk
+     * mutates the requeued waiter's prio to task->prio (rtmutex.c:681) BEFORE
+     * rt_mutex_enqueue (rtmutex.c:684) sorts it into the tree; with the
+     * sentinel at 140 the trigger's prio (121..139) sorts LEFT and
+     * rb_insert_color_cached (rbtree.h:135-140) installs the KERNEL-STACK
+     * node as rb_leftmost - every later rt_mutex_top_waiter
+     * (rtmutex_common.h:53-62) then follows a dangling stack pointer once the
+     * pselect frame dies (the minidump #12 BUG_ON class). A sentinel prio
+     * below EVERY sched_setattr result (and below every task->prio incl. SCHED_
+     * DEADLINE's -1, whose deadline=0 tiebreak also sorts right) makes every
+     * requeue insert RIGHT, so rb_leftmost never leaves the sentinel. */
+    inline constexpr std::uint32_t kRtMutexSentinelPrio = 0xFFFFFFFFu;
+
     /* +0x00 wait_lock=0 (qspinlock unlocked: __ARCH_SPIN_LOCK_UNLOCKED
-     * .val = 0), +0x08 rb_node = +0x10 rb_leftmost = waiter_node, +0x18
-     * owner. */
+     * .val = 0), +0x08 rb_root.rb_node = waiter_node (the sentinel anchor),
+     * +0x10 rb_leftmost = 0 (pass6.7: the empty cache - rt_mutex_top_waiter
+     * returns NULL with zero derefs and the requeue inserts right, so the
+     * field never moves), +0x18 owner. */
     [[nodiscard]] bool build_rt_mutex_header(
         std::span<std::byte> header, const RtMutexHeaderSpec &spec) noexcept;
 
@@ -149,6 +164,24 @@ namespace ghostlock::memory {
         const char *field;    /* lock_header | waiter_node | canary */
         bool ok;
     };
+
+    /* pass6.7 (DIAGNOSIS12 §6): the PLANT_RECYCLED divergence inventory.
+     * On a failed check, enumerate EVERY divergent 8-byte word across the
+     * lock header window, the node window and the canary surface (field +
+     * chunk-relative offset + want/got) so one trace distinguishes H1
+     * (foreign page content: scattered words, values no plant can produce)
+     * from H2 (a planter-vs-verifier disagreement: one systematic word).
+     * Returns the number of divergences found (capped by `cap`). */
+    struct RtMutexPlantDiff {
+        const char *field;
+        std::size_t off;
+        std::uint64_t want;
+        std::uint64_t got;
+    };
+
+    [[nodiscard]] std::size_t rt_mutex_plant_diffs(
+            std::span<const std::byte> chunk, const RtMutexPlantSpec &spec,
+            RtMutexPlantDiff *out, std::size_t cap) noexcept;
 
     /* Verify the plant image at trigger time: the lock header window, the
      * planted node and the whole canary surface. */

