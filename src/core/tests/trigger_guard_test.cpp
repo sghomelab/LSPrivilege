@@ -22,6 +22,11 @@ static TriggerGuardState healthy() {
     s.target = 0x11111111u;
     s.chain = 0x22222222u;
     s.guard_enabled = true;
+    /* pass6.7 (DIAGNOSIS12 §5): the requeue-state + freshness + single-walk
+     * preconditions. */
+    s.owner_chain_done = 1;
+    s.deposit_age_us = 1000;
+    s.walk_done = 0;
     return s;
 }
 
@@ -109,7 +114,7 @@ int32_t main() {
         s.wait = 0x80005f7fu;
         s.owner_chain_done = 1;
         s.consumer_inflight = 1;
-        char line[256];
+        char line[384];
         const std::size_t n =
                 trigger_chainstate_line(line, sizeof(line), 3, s, "pass");
         assert(n > 0 && n < sizeof(line));
@@ -129,6 +134,32 @@ int32_t main() {
         assert(text.find("consumer_inflight=1") != std::string::npos);
         assert(text.find("guard=pass") != std::string::npos);
         assert(line[n - 1] == '\n');
+    }
+    /* pass6.7 (DIAGNOSIS12 §5): the arm-side preconditions added for the
+ * H1 class - the requeue-state settlement, the deposit freshness ceiling
+ * and the single-walk-per-slot policy. */
+    {
+        auto s = healthy();
+        s.owner_chain_done = 0;
+        const auto v = trigger_guard_check(s);
+        assert(!v.ok && std::strcmp(v.reason, "owner-chain-not-done") == 0);
+    }
+    {
+        auto s = healthy();
+        s.deposit_age_us = kMaxDepositToArmUs + 1;
+        const auto v = trigger_guard_check(s);
+        assert(!v.ok && std::strcmp(v.reason, "stale-deposit") == 0);
+    }
+    {
+        auto s = healthy();
+        s.deposit_age_us = -1;
+        assert(!trigger_guard_check(s).ok);
+    }
+    {
+        auto s = healthy();
+        s.walk_done = 1;
+        const auto v = trigger_guard_check(s);
+        assert(!v.ok && std::strcmp(v.reason, "slot-already-walked") == 0);
     }
     return 0;
 }

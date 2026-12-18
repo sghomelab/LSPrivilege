@@ -276,10 +276,11 @@ int32_t main() {
 
     const WalkResult w = run_walk(m, lock, waiter);
 
-    /* The walk's top waiter stays the planted node (equal prio => insert
-     * right) => the [9] wake is skipped entirely. */
-    assert(w.top_before == node);
-    assert(w.top_after == node);
+    /* pass6.7 contract: rb_leftmost stays EMPTY (0) - rt_mutex_top_waiter
+     * returns NULL with zero dereferences (the [660] follow is never taken)
+     * and the [9] wake is skipped (pre == post == NULL). */
+    assert(w.top_before == 0);
+    assert(w.top_after == 0);
     assert(!w.wake);
 
     /* The write primitive wrote exactly *(TARGET)=VALUE and *(VALUE+8)=TARGET
@@ -316,8 +317,8 @@ int32_t main() {
     assert((m.peek64(node + 0x00) & 1) == 1); /* still BLACK-root-encoded */
 
     /* Family C proof witness: the erase's only upstream chase (rb_next on a
-     * leftmost node) is unreachable - leftmost was the planted node, not the
-     * erased one (asserted inside run_walk), and case 2 returns
+     * leftmost node) is unreachable - leftmost is the empty cache (0), not the
+     * erased node (asserted inside run_walk), and case 2 returns
      * rebalance=NULL so ____rb_erase_color never runs. */
 
     /* Round 2: the real usage pattern is one walk per fresh slot/attempt -
@@ -341,7 +342,7 @@ int32_t main() {
 
         const WalkResult w2 = run_walk(m, lock, waiter);
         assert(!w2.wake);
-        assert(w2.top_before == node && w2.top_after == node);
+        assert(w2.top_before == 0 && w2.top_after == 0);
         assert(m.peek64(target + 0x00) == value);
         assert(m.peek64(value + 0x08) == target);
         assert(m.null_derefs == 0);

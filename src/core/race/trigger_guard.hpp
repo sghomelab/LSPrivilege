@@ -24,6 +24,13 @@ namespace ghostlock::race {
      * EDEADLK on Linux/Android; "EAGAIN (errno 35)" in the owner brief). */
     inline constexpr int32_t kRequeueArmedErrno = 35;
 
+    /* pass6.7 (DIAGNOSIS12 §5): the freshness ceiling for the deposit->arm
+ * window. The healthy path is the route's own handshake (deposit -> settle
+ * -> CMP_REQUEUE_PI -> consumer guard), tens of milliseconds; anything past
+ * this ceiling is a stale deposit and the live page has had that long to be
+ * recycled (the H1 class the pass6.6 oops proved fatal). Fail closed. */
+    inline constexpr int64_t kMaxDepositToArmUs = 250000;
+
     struct TriggerGuardState {
         int32_t waiter_waiting; /* park armed (waiter event=park fired) */
         int32_t route_done;     /* nonzero: waiter no longer parked */
@@ -37,6 +44,9 @@ namespace ghostlock::race {
         int32_t owner_chain_done;
         int32_t consumer_inflight;
         bool guard_enabled;     /* GL_TRIGGER_GUARD=0 -> false */
+        /* pass6.7 additions (appended: no reordering) */
+        int64_t deposit_age_us; /* now - armed_deposit_us at arm time */
+        int32_t walk_done;      /* the armed slot already delivered a walk */
     };
 
     struct TriggerGuardVerdict {
@@ -54,6 +64,23 @@ namespace ghostlock::race {
         }
         if (s.requeue_errno != kRequeueArmedErrno) {
             return {false, "requeue-not-armed", false};
+        }
+        /* pass6.7 R1 (the requeue-state precondition): the requeue is the
+         * last kernel-side walk of our page; the trigger must follow while
+         * that chain state is still the settled one. */
+        if (s.owner_chain_done == 0) {
+            return {false, "owner-chain-not-done", false};
+        }
+        /* pass6.7 R2 (the tightest arm window): one armed walk per slot -
+         * the walk's own requeue mutates the tree, so a second walk is pure
+         * exposure with no write left to deliver. */
+        if (s.walk_done != 0) {
+            return {false, "slot-already-walked", false};
+        }
+        /* pass6.7 R3 (freshness): a stale deposit is the H1 exposure
+         * window; refuse to arm outside the ceiling. */
+        if (s.deposit_age_us < 0 || s.deposit_age_us > kMaxDepositToArmUs) {
+            return {false, "stale-deposit", false};
         }
         /* pass6.4 R1: NO word-identity abort - drift is expected while the PI
          * chain processes and is reported by the CHAINSTATE expect=/cur=
@@ -76,12 +103,14 @@ namespace ghostlock::race {
                 "CHAINSTATE attempt=%d wait=%u target=%u chain=%u "
                 "cur_target=%u cur_chain=%u expect_target=%u "
                 "expect_chain=%u parked=%d requeue_errno=%d requeue_ret=%ld "
-                "owner_chain_done=%d consumer_inflight=%d guard=%s\n",
+                "owner_chain_done=%d consumer_inflight=%d "
+                "deposit_age_us=%lld walk_done=%d guard=%s\n",
                 attempt, s.wait, s.target, s.chain, s.target, s.chain,
                 s.armed_target, s.armed_chain,
                 (s.waiter_waiting != 0 && s.route_done == 0) ? 1 : 0,
                 s.requeue_errno, static_cast<long>(s.requeue_ret),
                 s.owner_chain_done, s.consumer_inflight,
+                static_cast<long long>(s.deposit_age_us), s.walk_done,
                 guard_token != nullptr ? guard_token : "?");
         if (n <= 0) return 0;
         return static_cast<std::size_t>(n) < cap
