@@ -103,6 +103,12 @@ namespace ghostlock::race {
         std::atomic<int64_t> requeue_ret;
         std::atomic<uint32_t> armed_target_word;
         std::atomic<uint32_t> armed_chain_word;
+        /* pass6.6 (DIAGNOSIS11 §4): the armed plant identity + deposit
+         * timestamp for the consumer's atomic-arm re-read and ARM_TIMING.
+         * Static plant data - never part of the guard comparison set. */
+        std::atomic<std::uintptr_t> armed_lock_slot;
+        std::atomic<std::uintptr_t> armed_lock_node;
+        std::atomic<int64_t> armed_deposit_us;
 
     private:
         [[nodiscard]] int32_t abort_startup() noexcept;

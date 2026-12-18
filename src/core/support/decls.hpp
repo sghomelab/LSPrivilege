@@ -28,6 +28,11 @@ namespace ghostlock::support {
 
     long sched_setattr_tid(int32_t tid, int32_t nice_value);
 
+    /* pass6.6: the bare sched_setattr syscall (attr build + syscall only, no
+     * logging) so the consumer's atomic arm keeps its critical section
+     * syscall-clean up to the trigger itself. */
+    long sched_setattr_raw(int32_t tid, int32_t nice_value);
+
     void put64(unsigned char *p, size_t off, uint64_t value);
 
     void put32(unsigned char *p, size_t off, uint32_t value);

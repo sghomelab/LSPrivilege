@@ -39,6 +39,9 @@ bool ghostlock::race::PiRace::reset(
     requeue_ret.store(0, std::memory_order_relaxed);
     armed_target_word.store(0, std::memory_order_relaxed);
     armed_chain_word.store(0, std::memory_order_relaxed);
+    armed_lock_slot.store(0, std::memory_order_relaxed);
+    armed_lock_node.store(0, std::memory_order_relaxed);
+    armed_deposit_us.store(0, std::memory_order_relaxed);
     return true;
 }
 
