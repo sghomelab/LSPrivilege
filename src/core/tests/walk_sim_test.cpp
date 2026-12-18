@@ -614,8 +614,9 @@ int32_t main() {
         assert(m.peek(kOwnerTask + 0x08) == 0);
     }
 
-    /* (g) the arm contract: the guard refuses every state this sim marks
- * unsafe (the requeue state, the deposit freshness, single-walk). */
+    /* (g) the arm contract (pass6.8 DIAGNOSIS13 §2): the guard refuses every
+ * state this sim marks unsafe (the requeue state, the deposit freshness,
+ * single-walk) but NO LONGER gates on owner_chain_done (refuted). */
     {
         using namespace ghostlock::race;
         TriggerGuardState s{};
@@ -623,20 +624,63 @@ int32_t main() {
         s.route_done = 0;
         s.requeue_errno = kRequeueArmedErrno;
         s.requeue_ret = -1;
-        s.owner_chain_done = 1;
+        s.owner_chain_done = 0; /* the healthy S1/S3/S4 value - now IGNORED */
         s.consumer_inflight = 1;
         s.guard_enabled = true;
         s.deposit_age_us = 1000;
         s.walk_done = 0;
         assert(trigger_guard_check(s).ok);
-        s.owner_chain_done = 0;
-        assert(!trigger_guard_check(s).ok);
+        /* pass6.8: owner_chain_done is REFUTED - both values pass (every
+         * healthy arm had 0; the pass6.7 gate aborted them all). */
         s.owner_chain_done = 1;
+        assert(trigger_guard_check(s).ok);
+        s.owner_chain_done = 0;
+        assert(trigger_guard_check(s).ok);
+        /* the real guards still fail closed */
         s.deposit_age_us = kMaxDepositToArmUs + 1;
         assert(!trigger_guard_check(s).ok);
         s.deposit_age_us = 1000;
         s.walk_done = 1;
         assert(!trigger_guard_check(s).ok);
+        s.walk_done = 0;
+        s.requeue_errno = 9;
+        assert(!trigger_guard_check(s).ok);
+        s.requeue_errno = kRequeueArmedErrno;
+        s.route_done = 1;
+        assert(!trigger_guard_check(s).ok);
+    }
+
+    /* (h) pass6.8 DIAGNOSIS13 §2: the FALSE-POSITIVE regression vector. The
+ * S1/S3/S4 healthy-arm snapshot (parked=1, requeue_errno=35,
+ * owner_chain_done=0, deposit_age=59419us, walk_done=0) is EXACTLY the state the
+ * pass6.7 owner_chain_done==1 gate wrongly aborted (the S8
+ * TRIGGER-GUARD ABORT reason=owner-chain-not-done). It must PASS the corrected
+ * guard and, in the walk-sim, deliver W1 exactly once with a clean [9] exit.
+ * This is the vector that would have caught the pass6.7 bug. */
+    {
+        using namespace ghostlock::race;
+        TriggerGuardState s{};
+        s.waiter_waiting = 1;
+        s.route_done = 0;
+        s.requeue_errno = kRequeueArmedErrno; /* 35 */
+        s.requeue_ret = -1;
+        s.owner_chain_done = 0; /* the healthy value - pass6.7 aborted it */
+        s.consumer_inflight = 1;
+        s.guard_enabled = true;
+        s.deposit_age_us = 59419; /* the S8 observed deposit age */
+        s.walk_done = 0;
+        const TriggerGuardVerdict v = trigger_guard_check(s);
+        assert(v.ok && !v.bypassed && v.reason[0] == 0);
+        /* and the walk delivers W1 exactly once with a clean [9] exit */
+        Mem m;
+        plant(m, lock, node, memory::kRtMutexSentinelPrio);
+        deposit(m, kStackVa, value, target, lock);
+        const WalkOut r = run_walk(m, kConsumerTask, kConsumerTask, lock, 121,
+                                   target, value);
+        assert(r.safe && r.w1_delivered);
+        assert(r.exit == Exit::OwnerExit);
+        assert(!r.woke);
+        assert(m.faults == 0);
     }
 
     return 0;
