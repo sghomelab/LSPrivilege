@@ -467,6 +467,34 @@ namespace ghostlock::walkreplay {
         return finalize();
     }
 
+    /* ---- pass7.4 (DIAGNOSIS19 §5): [7] requeue-tree coherence --------------
+     * The load-only replay model cannot see the header/node MISMATCH class:
+     * when the lock header's waiters.rb_root.rb_node points at bytes other
+     * than the node planted for the armed slot, every kernel-side load still
+     * resolves inside readable sprayed bytes (the [663] dequeue and the [684]
+     * enqueue descent follow whatever the root word says), so the plain replay
+     * can come back SAFE while the kernel walks a tree whose root is NOT our
+     * stamped node - the exact geometry trial 72's WALKGATE never checked (it
+     * armed the legacy pair; DIAGNOSIS19 §2.2). The gate identity IS the stamp
+     * contract: rt_mutex_enqueue descends from lock->waiters.rb_node, so the
+     * root word must equal the stamped node VA produced by the planter's single
+     * geometry authority (attack::slot_geometry). Fail closed otherwise. */
+    struct RequeueCoherence {
+        bool coherent = false;
+        const char *why = nullptr; /* non-null only when !coherent */
+    };
+
+    /* Pure verdict-layer check: header_root (the word read from the lock
+     * header's +0x08) against stamped_node_va (the armed slot's planted node
+     * VA). A zero/unknown stamped identity is NEVER coherent (fail closed). */
+    [[nodiscard]] inline RequeueCoherence requeue_coherence(
+            std::uint64_t header_root,
+            std::uint64_t stamped_node_va) noexcept {
+        if (stamped_node_va != 0 && header_root == stamped_node_va)
+            return {true, nullptr};
+        return {false, "header-node-mismatch"};
+    }
+
     /* ---- Part 3: on-device pre-fire gate ---------------------------------
      * A compact, allocation-free wrapper that runs the SAME replay() over the
      * ACTUAL bytes the walk will read (the deposit words + planted pointers),
@@ -541,7 +569,29 @@ namespace ghostlock::walkreplay {
         m.add_region(in.task_va, in.task_va + 0xB00, Klass::RealTask, rtb,
                      sizeof(rtb));
         m.add_region(in.img_base, in.img_end, Klass::Image, imgb, sizeof(imgb));
-        return replay(m, in.task_va, in.task_va);
+        Verdict rv = replay(m, in.task_va, in.task_va);
+        /* pass7.4 (DIAGNOSIS19 §5): upgrade a CLEAN walk whose header root
+         * does not point at the stamped node - the mismatch class the
+         * load-only model cannot see (a foreign-but-readable root replays
+         * SAFE while the kernel's [663]/[684] tree operations descend through
+         * bytes that are NOT our plant). Fires only when the replay itself is
+         * safe: an unsafe replay already carries its own (more specific)
+         * finding, e.g. the enqueue-descent load failure. Main phase => the
+         * predeposit veto rule stands it on ANY prio word. */
+        if (rv.safe) {
+            const RequeueCoherence rc =
+                    requeue_coherence(in.lock_root, in.node_va);
+            if (!rc.coherent) {
+                rv.safe = false;
+                rv.field = "lock->waiters.rb_node";
+                rv.src = "rtmutex.c:684";
+                rv.why = rc.why;
+                rv.phase = WalkPhase::Main;
+                rv.va = in.lock_root;
+                rv.val = in.node_va; /* the expected stamp */
+            }
+        }
+        return rv;
     }
 
     /* ---- pass7.1 (DIAGNOSIS16): the pre-deposit prio-word rule -----------

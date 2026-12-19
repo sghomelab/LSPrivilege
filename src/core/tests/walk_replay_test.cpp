@@ -17,6 +17,7 @@
 //   models the wake continuation at real task offsets, and proves the finding
 //   by flipping node->prio so the requeue inserts leftmost -> [703] wake fires
 //   -> wake_up_process(init_task) -> image-indexed task->pi_lock deref.
+#include "attack/write_guard.hpp"
 #include "race/walk_replay.hpp"
 
 #include <cassert>
@@ -566,6 +567,112 @@ int main() {
         /* (iv) the gate seam ran once per end-to-end vector. */
         assert(gate_calls == 2);
         std::printf("gate seam calls = %zu\n", gate_calls);
+    }
+
+    // ---- pass7.4 (DIAGNOSIS19 §5): [7] requeue-tree coherence vectors ------
+    // Trial 72's WALKGATE armed the LEGACY pair (fake_lock/fake_w0) because
+    // race->armed_* are stored only at the END of build_fdsets - its SAFE
+    // verdict covered geometry the mode=slot walk never reads, and nothing in
+    // the replay checked that the lock header's rb_root points at the node
+    // planted for the armed slot. The load-only model cannot see that class: a
+    // root pointing at ANOTHER readable sprayed region replays clean while the
+    // kernel's [663]/[684] dequeue/enqueue descends through bytes that are not
+    // our plant. requeue_coherence + the walk_gate upgrade make the mismatch a
+    // replay finding pre-device; these vectors pin both required regressions.
+    {
+        /* (A0) the pure helper: exact identity => coherent; any other root =>
+         * mismatch; a zero/unknown stamped identity is NEVER coherent. */
+        assert(requeue_coherence(kNode, kNode).coherent);
+        assert(!requeue_coherence(kNode + ghostlock::attack::kRtMutexNodeStride, kNode).coherent);
+        assert(requeue_coherence(kNode + ghostlock::attack::kRtMutexNodeStride,
+                                 kNode).why != nullptr &&
+               std::strcmp(requeue_coherence(kNode + ghostlock::attack::kRtMutexNodeStride,
+                                             kNode).why,
+                           "header-node-mismatch") == 0);
+        assert(!requeue_coherence(kNode, 0).coherent /* fail closed */);
+
+        std::size_t gate_calls = 0;
+        const auto counted_gate = [&gate_calls](const GateIn &in) {
+            gate_calls++;
+            return walk_gate(in);
+        };
+
+        /* (A1) MISMATCH inside a modeled window: root -> node+0x08 (still
+         * inside the planted-node byte window walk_gate models). Every load
+         * resolves, the plain replay would come back SAFE - the guard must
+         * flip it. Main phase => the veto stands on BOTH baseline words
+         * (trial-70/71 lesson: a non-wake finding is never downgraded). */
+        {
+            GateIn in = fill_gate(0);
+            in.node_prio = kPredepositTemplatePrio;
+            in.task_prio = 139; /* device trigger prio */
+            in.lock_root = kNode + 0x08; /* != stamped node, modeled window */
+            Verdict v = counted_gate(in);
+            std::printf("\ncoherence (root=node+8): replay=%s "
+                        "field=%s why=%s -> %s\n",
+                        v.safe ? "SAFE (BAD)" : "UNSAFE (ok)",
+                        v.field ? v.field : "-",
+                        v.why ? v.why : "-",
+                        predeposit_prio_veto(v, in.node_prio) ? "VETO (ok)"
+                                                              : "proceed (BAD)");
+            assert(!v.safe);
+            assert(v.field != nullptr &&
+                   std::strcmp(v.field, "lock->waiters.rb_node") == 0);
+            assert(v.src != nullptr && std::strcmp(v.src, "rtmutex.c:684") == 0);
+            assert(v.why != nullptr &&
+                   std::strcmp(v.why, "header-node-mismatch") == 0);
+            assert(v.phase == WalkPhase::Main);
+            assert(v.va == in.lock_root && v.val == kNode);
+            assert(predeposit_prio_baseline(in.node_prio));
+            assert(predeposit_prio_veto(v, in.node_prio)); /* stands */
+            assert(predeposit_prio_veto(v, 0xFFFFFFFFull)); /* sentinel too */
+        }
+
+        /* (B1) COHERENT stamped node + Image-provenance wake task: the walk
+         * runs the FULL depth through [9] - owner==0 clean exit, leftmost
+         * insert, the rtmutex.c:703-704 wake fires on the deposit-residue
+         * stack waiter whose task word is init_task (Image). The only finding
+         * stays inside the WakeContinuation closure, so the gate rule PROCEEDS
+         * ("safe through [9]" at the decision layer) - the pass7.2 downgrade
+         * contract, re-pinned under the coherence regime. */
+        {
+            GateIn in = fill_gate(0);
+            in.node_prio = kPredepositTemplatePrio;
+            in.task_prio = 139; /* 139 < 140 => LEFT insert => wake fires */
+            assert(requeue_coherence(in.lock_root, in.node_va).coherent);
+            Verdict v = counted_gate(in);
+            std::printf("coherence (stamped node + image task): "
+                        "replay=%s field=%s phase=%s -> %s\n",
+                        v.safe ? "SAFE" : "UNSAFE",
+                        v.field ? v.field : "-",
+                        v.phase == WalkPhase::WakeContinuation ? "wake"
+                                                               : "main",
+                        predeposit_prio_veto(v, in.node_prio) ? "VETO (BAD)"
+                                                              : "proceed (ok)");
+            /* Reached the wake depth: whatever the closure reports, it is NOT
+             * a Main-phase finding - [9]'s clean-exit branch ran to completion. */
+            assert(v.phase == WalkPhase::WakeContinuation);
+            assert(predeposit_prio_baseline(in.node_prio));
+            assert(!predeposit_prio_veto(v, in.node_prio)); /* proceed */
+        }
+
+        /* (B2) COHERENT + sentinel word: the requeue sorts RIGHT, leftmost
+         * stays 0, no wake - fully SAFE, unchanged by the coherence guard
+         * (the pass7.0 contract re-pinned at the device trigger prio). */
+        {
+            GateIn in = fill_gate(0);
+            in.node_prio = 0xFFFFFFFFu;
+            in.task_prio = 139;
+            Verdict v = counted_gate(in);
+            std::printf("coherence (sentinel): %s\n",
+                        v.safe ? "SAFE (ok)" : "UNSAFE (BAD)");
+            assert(v.safe);
+            assert(!predeposit_prio_veto(v, in.node_prio));
+        }
+
+        /* (A2) the seam ran once per end-to-end vector. */
+        assert(gate_calls == 3);
+        std::printf("coherence gate seam calls = %zu\n", gate_calls);
     }
 
     std::printf("\nALL WALK-REPLAY CHECKS PASSED\n");
