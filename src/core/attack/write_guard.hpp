@@ -96,6 +96,35 @@ namespace ghostlock::attack {
                kRtMutexNodeStride * (slot & (kSprayLockSlotRotation - 1u));
     }
 
+    /* pass7.4 (DIAGNOSIS19 §3-§4): the ONE geometry authority for a spray-lock
+     * slot. The planter's header stamp (rb_root.rb_node = node_va), the node
+     * plant target, the deposit-path zerocheck/spec verification and the
+     * arming identity ALL consume this pair, so a header field can never point
+     * at bytes other than the node planted for the same slot index (the
+     * header/node mismatch class walk-replay now flags pre-device). Derived
+     * solely from the two primitives above - no second formula anywhere. */
+    struct SlotGeometry final {
+        std::uintptr_t slot_va = 0;
+        std::uintptr_t node_va = 0;
+    };
+
+    [[nodiscard]] inline SlotGeometry slot_geometry(std::uintptr_t page_base,
+                                                   std::uint32_t slot) noexcept {
+        return SlotGeometry{spray_lock_slot(page_base, slot),
+                            rt_mutex_node_va(page_base, slot)};
+    }
+
+    /* Inverse of spray_lock_slot: the rotation index a slot VA carries under
+     * page_base. Span validity of the slot VA is the caller's range check
+     * (fail-closed outside the sprayed span); this is pure index recovery. */
+    [[nodiscard]] inline std::uint32_t slot_index(std::uintptr_t page_base,
+                                                 std::uintptr_t slot_va) noexcept {
+        return static_cast<std::uint32_t>(
+                ((slot_va - page_base - kSprayLockAreaBase) /
+                 kSprayLockSlotStride) &
+                (kSprayLockSlotRotation - 1u));
+    }
+
     /* pass6.1, trial-1 H1: the slot region is zero only if the reclaim
  * handshake landed a payload frag on its 4K page (the landing is per-4K-page
  * and unverified - DIAGNOSIS6.md §2). The one thing the code can read back is
@@ -146,6 +175,25 @@ namespace ghostlock::attack {
     inline constexpr long long kPayloadDeltaTcp = 0;
     inline constexpr std::size_t kPayloadChunkSize = 0x8000;
     inline constexpr std::size_t kPayloadChunks = 2;
+
+    /* pass7.4 (DIAGNOSIS19 §4): build-time geometry contract for the single
+     * source of truth above. The slot area and the node area are disjoint and
+     * both fit inside one payload chunk for EVERY rotation index, and each
+     * slot's dirty extent / node fits its stride - so slot_geometry's pair is
+     * always representable and the header stamp can never alias another slot's
+     * bytes. Any constant edit that breaks these fails the build. */
+    static_assert(kSprayLockAreaBase + kSprayLockSlotStride * kSprayLockSlotRotation <=
+                      kRtMutexNodeAreaBase,
+                  "spray-lock slot area must stay clear of the node area");
+    static_assert(kRtMutexNodeAreaBase +
+                          kRtMutexNodeStride * kSprayLockSlotRotation <=
+                      kPayloadChunkSize,
+                  "node area must fit inside the payload chunk");
+    static_assert(kSprayLockSlotSpan <= kSprayLockSlotStride &&
+                      kRtMutexHeaderSize <= kSprayLockSlotStride,
+                  "slot dirty extent must fit the slot stride");
+    static_assert(kRtMutexNodeSize <= kRtMutexNodeStride,
+                  "planted node must fit the node stride");
 
     /* pass6.5: a source window under the ACTIVE landing delta across both
  * chunk copies, compared against the planted image. Returns the first
