@@ -26,6 +26,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "memory/payload_builder.h"
+
 namespace ghostlock::walkreplay {
 
     /* struct rt_mutex { wait_lock +0x00, waiters.rb_node +0x08,
@@ -512,6 +514,57 @@ namespace ghostlock::walkreplay {
                      sizeof(rtb));
         m.add_region(in.img_base, in.img_end, Klass::Image, imgb, sizeof(imgb));
         return replay(m, in.task_va, in.task_va);
+    }
+
+    /* ---- pass7.1 (DIAGNOSIS16): the pre-deposit prio-word rule -----------
+     * The PRE-requeue gate (PiRace::run, threads.cpp) runs BEFORE the deposit
+     * stashes the armed slot node, so its identity falls back to the legacy W0
+     * waiter. The spray builder stamps that node's +0x40 prio word
+     * deterministically with kernel::FAKE_WAITER_PRIO (140; support/util.cpp
+     * put32 at W0_OFF + the profile prio offset / FAKE_WAITER_PI_TREE_PRIO_OFF,
+     * upper half zero in the zero-initialized buffer), while the DEPOSITED
+     * slot node carries memory::kRtMutexSentinelPrio (0xFFFFFFFF). Both words
+     * prove the page still carries OUR plant -> not hot -> proceed. Any OTHER
+     * word can only come from a live kernel node (the S9 class; gl68/gl69 saw
+     * varying prios such as 200) -> veto, fail closed. Trial 70 proved the raw
+     * sentinel-equality clause vetoes EVERY arm on the constant template 0x8c
+     * (14/14 distinct pages, 0 requeues) and stalls the exploit.
+     *
+     * kPredepositTemplatePrio is a LOCAL copy of kernel::FAKE_WAITER_PRIO:
+     * kernel/constants.hpp pulls kernel/offset.h, which requires TARGET_CONFIG_H
+     * that hermetic host TUs (walk_replay_test, no Makefile change) do not
+     * define. threads.cpp static_asserts the agreement with the real kernel
+     * constant, so any divergence fails the build (two-sided consistency). */
+    inline constexpr std::uint64_t kPredepositTemplatePrio = 140;
+
+    [[nodiscard]] inline bool predeposit_prio_baseline(
+            std::uint64_t word) noexcept {
+        return word == static_cast<std::uint64_t>(memory::kRtMutexSentinelPrio) ||
+               word == kPredepositTemplatePrio;
+    }
+
+    /* One pre-deposit gate decision: true => VETO the arm. A non-baseline word
+     * vetoes outright (hot node - keeps the S9-class power, including low-prio
+     * hot nodes the enqueue sort alone would place right of the trigger). A
+     * baseline word keeps every replay finding EXCEPT the one consequence the
+     * template prio itself provokes: with the device trigger prio (120 +
+     * PSELECT_CONSUMER_NICE = 139) < 140 the enqueue descent sorts the requeued
+     * waiter LEFT of the template node, rb_leftmost moves onto the LIVE stack
+     * waiter and the rtmutex.c:703-704 wake fires on it. The model conservatively
+     * maps that wake through sw_task = init_task (image) and reports
+     * sched_class->enqueue_task image-indexed; on the live trigger task the same
+     * wake is the ordinary PI propagation wake, NOT the S9 dangling/fake-pointer
+     * deref class (which needs a HOT node arming leftmost). Downgrade ONLY that
+     * exact field+why signature - any other replay finding (lock/tree/task
+     * provenance, entry->prio load failures, ...) stands. */
+    [[nodiscard]] inline bool predeposit_prio_veto(const Verdict &gv,
+                                                   std::uint64_t node_prio) noexcept {
+        if (!predeposit_prio_baseline(node_prio)) return true; /* hot */
+        if (gv.safe) return false;                             /* clean plant */
+        return !(gv.field != nullptr &&
+                 std::strcmp(gv.field, "sched_class->enqueue_task") == 0 &&
+                 gv.why != nullptr &&
+                 std::strcmp(gv.why, "image-indexed") == 0);
     }
 
 } // namespace ghostlock::walkreplay

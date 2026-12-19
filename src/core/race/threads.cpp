@@ -824,17 +824,30 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
                 const walkreplay::Verdict gv = walkreplay::walk_gate(gin);
                 gate_safe = gv.safe;
                 gate_field = gv.safe ? nullptr : gv.field;
-                /* pass7.0: the empty-slot contract. The deposit plants the
-                 * sentinel node (prio 0xFFFFFFFF); ANY other prio word means
-                 * the slot region is HOT - recycled to a real node (the S9
-                 * class) - even when the enqueue comparison alone would sort
-                 * it right of every trigger prio (a real nice-0 node at prio
-                 * 120 beats no trigger). Fail closed on the sentinel word;
-                 * the replay above stays the walk oracle for everything
-                 * else. */
-                if (gin.node_prio != memory::kRtMutexSentinelPrio) {
+                /* pass7.1 (DIAGNOSIS16): the baseline-vs-hot rule. Pre-deposit
+                 * the armed fields read zero, so the identity falls back to the
+                 * legacy W0 waiter whose +0x40 prio word the spray builder
+                 * stamps with kernel::FAKE_WAITER_PRIO (140) - the pass7.0
+                 * sentinel contract was unsatisfiable AT THIS SITE (the deposit
+                 * plants 0xFFFFFFFF only after the gate ran) and vetoed every
+                 * arm (trial 70: constant 0x8c across 14 distinct pages, 0
+                 * requeues, stall). Accept exactly {sentinel, template prio} as
+                 * "our plant, not hot"; veto anything else (a live kernel node -
+                 * the S9 class); the replay keeps veto power for every other
+                 * layout finding - the wake continuation the template prio
+                 * itself provokes is downgraded by exact field+why signature
+                 * only (walk_replay.hpp: predeposit_prio_veto). */
+                /* Two-sided consistency: the hermetic walkreplay baseline word
+                 * must stay the spray builder's stamp. */
+                static_assert(walkreplay::kPredepositTemplatePrio ==
+                              static_cast<std::uint64_t>(
+                                      kernel::FAKE_WAITER_PRIO));
+                if (walkreplay::predeposit_prio_veto(gv, gin.node_prio)) {
                     gate_safe = false;
-                    gate_field = "node->prio";
+                    gate_field = walkreplay::predeposit_prio_baseline(
+                                        gin.node_prio)
+                                    ? gv.field        /* baseline: replay field */
+                                    : "node->prio";   /* hot: fail closed */
                 }
                 (void) snprintf(
                         gateline, sizeof(gateline),
