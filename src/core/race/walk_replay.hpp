@@ -66,6 +66,17 @@ namespace ghostlock::walkreplay {
         UserVal     /* loaded from User - already unsafe */
     };
 
+    /* pass7.2 (DIAGNOSIS17): walk-phase tag. Main = the rt_mutex_adjust_prio_chain
+     * body ([1]-[9] requeue walk, owner hop, enqueue descent, the top_waiter->task
+     * hop). WakeContinuation = everything recorded inside wake_up_process() - the
+     * rtmutex.c:703-704 wake fired by a leftmost insert: try_to_wake_up reads
+     * p->state, locks p->pi_lock, follows p->sched_class and indexes
+     * sched_class->enqueue_task. The tag lets predeposit_prio_veto downgrade
+     * exactly that closure (ANY field, ANY why) on a baseline prio word, instead
+     * of a single hard-coded signature - pass7.1's signature whitelist missed the
+     * device shape (DIAGNOSIS17 §2: 12/12 arms died at wake_task->pi_lock). */
+    enum class WalkPhase : std::uint8_t { Main, WakeContinuation };
+
     struct Loaded {
         std::uint64_t value = 0;
         Prov prov = Prov::Known;
@@ -100,9 +111,11 @@ namespace ghostlock::walkreplay {
         std::size_t nsteps = 0;
         bool record = true;      /* false => do not fill `steps` (on-device) */
         bool unsafe = false;
+        WalkPhase phase = WalkPhase::Main; /* current recording phase (pass7.2) */
         const char *unsafe_field = nullptr;
         const char *unsafe_src = nullptr;
         const char *unsafe_why = nullptr;
+        WalkPhase unsafe_phase = WalkPhase::Main; /* phase at the first finding */
         std::uint64_t unsafe_va = 0;
         std::uint64_t unsafe_val = 0;
 
@@ -131,6 +144,7 @@ namespace ghostlock::walkreplay {
                 unsafe_field = field;
                 unsafe_src = src;
                 unsafe_why = why;
+                unsafe_phase = phase;
                 unsafe_va = va;
                 unsafe_val = val;
             }
@@ -321,6 +335,10 @@ namespace ghostlock::walkreplay {
         std::uint64_t va = 0;
         std::uint64_t val = 0;
         std::size_t nsteps = 0;
+        /* pass7.2 (DIAGNOSIS17): which walk path recorded the finding -
+         * Main (chain body / enqueue descent) or WakeContinuation (the
+         * rtmutex.c:703-704 wake closure). Only meaningful when !safe. */
+        WalkPhase phase = WalkPhase::Main;
     };
 
     /* Replay rt_mutex_adjust_prio_chain (rtmutex.c:448-794) + entry
@@ -353,6 +371,7 @@ namespace ghostlock::walkreplay {
                 r.field = m.unsafe_field;
                 r.src = m.unsafe_src;
                 r.why = m.unsafe_why;
+                r.phase = m.unsafe_phase;
                 r.va = m.unsafe_va;
                 r.val = m.unsafe_val;
             }
@@ -414,7 +433,16 @@ namespace ghostlock::walkreplay {
                     Loaded wt = m.load(post.value, post.prov, kWTask,
                                        "top_waiter->task", s704);
                     if (!wt.ok) return finalize();
+                    /* pass7.2 (DIAGNOSIS17): tag the WAKE CONTINUATION - every
+                     * step recorded inside wake_up_process belongs to the
+                     * rtmutex.c:703-704 try_to_wake_up chain, the closure
+                     * predeposit_prio_veto downgrades as a whole on a baseline
+                     * prio word. top_waiter->task above stays Main: it selects
+                     * WHICH task gets woken; it is not part of the wake deref
+                     * closure (DIAGNOSIS17 §3 boundary). */
+                    m.phase = WalkPhase::WakeContinuation;
                     wake_up_process(m, wt.value, wt.prov, s704);
+                    m.phase = WalkPhase::Main;
                     if (m.unsafe) return finalize();
                 }
                 (void) now_leftmost;
@@ -545,26 +573,32 @@ namespace ghostlock::walkreplay {
 
     /* One pre-deposit gate decision: true => VETO the arm. A non-baseline word
      * vetoes outright (hot node - keeps the S9-class power, including low-prio
-     * hot nodes the enqueue sort alone would place right of the trigger). A
-     * baseline word keeps every replay finding EXCEPT the one consequence the
-     * template prio itself provokes: with the device trigger prio (120 +
-     * PSELECT_CONSUMER_NICE = 139) < 140 the enqueue descent sorts the requeued
-     * waiter LEFT of the template node, rb_leftmost moves onto the LIVE stack
-     * waiter and the rtmutex.c:703-704 wake fires on it. The model conservatively
-     * maps that wake through sw_task = init_task (image) and reports
-     * sched_class->enqueue_task image-indexed; on the live trigger task the same
-     * wake is the ordinary PI propagation wake, NOT the S9 dangling/fake-pointer
-     * deref class (which needs a HOT node arming leftmost). Downgrade ONLY that
-     * exact field+why signature - any other replay finding (lock/tree/task
-     * provenance, entry->prio load failures, ...) stands. */
+     * hot nodes the enqueue sort alone would place right of the trigger). On a
+     * baseline word the replay's WAKE CONTINUATION is downgraded as a WHOLE
+     * PATH: every finding tagged WalkPhase::WakeContinuation - exactly the
+     * fields recorded inside wake_up_process(), i.e. {wake_task->state,
+     * wake_task->pi_lock, wake_task->sched_class, sched_class->enqueue_task}
+     * with ANY why (load-failure, image-indexed, user) - proceeds. Rationale:
+     * the deterministic template stamp (140) vs the device trigger prio (120 +
+     * PSELECT_CONSUMER_NICE = 139) sorts the requeued waiter LEFT of the
+     * template node, rb_leftmost moves onto the LIVE stack waiter and the
+     * rtmutex.c:703-704 wake fires on it; dereferencing the template's own
+     * task/lock pointers through that wake is a modeling artifact, NOT evidence
+     * of a hot slot - on the live trigger task the same wake is the ordinary
+     * PI propagation wake, and the S9 dangling/fake-pointer deref class needs
+     * a HOT node arming leftmost. Trial 71 proved a single-signature whitelist
+     * (pass7.1: only sched_class->enqueue_task/image-indexed, the HOST-modeled
+     * shape where fill_gate parks the wake target inside the wide image window)
+     * misses the DEVICE shape: the template carries REAL kernel-range task
+     * pointers, so the wake walk dies at a LOAD - field=wake_task->pi_lock,
+     * why=unknown - a different field+why, and vetoed 12/12 arms (stall).
+     * Findings OUTSIDE the wake path (entry->prio, lock/tree/task provenance,
+     * top_waiter->task, ...) stand and veto with their own field. */
     [[nodiscard]] inline bool predeposit_prio_veto(const Verdict &gv,
                                                    std::uint64_t node_prio) noexcept {
         if (!predeposit_prio_baseline(node_prio)) return true; /* hot */
         if (gv.safe) return false;                             /* clean plant */
-        return !(gv.field != nullptr &&
-                 std::strcmp(gv.field, "sched_class->enqueue_task") == 0 &&
-                 gv.why != nullptr &&
-                 std::strcmp(gv.why, "image-indexed") == 0);
+        return gv.phase != WalkPhase::WakeContinuation; /* non-wake stands */
     }
 
 } // namespace ghostlock::walkreplay

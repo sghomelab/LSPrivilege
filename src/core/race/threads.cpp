@@ -767,7 +767,7 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
             gate_field = "chunk";
             (void) snprintf(
                     gateline, sizeof(gateline),
-                    "WALKGATE arm_id=%d verdict=UNSAFE field=chunk "
+                    "WALKGATE arm_id=%d verdict=UNSAFE field=chunk why=- "
                     "src=predeposit node_prio=0",
                     arm_id.load());
         } else {
@@ -783,7 +783,7 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
                 gate_field = "window";
                 (void) snprintf(
                         gateline, sizeof(gateline),
-                        "WALKGATE arm_id=%d verdict=UNSAFE field=window "
+                        "WALKGATE arm_id=%d verdict=UNSAFE field=window why=- "
                         "src=predeposit node_prio=0",
                         arm_id.load());
             } else {
@@ -822,40 +822,52 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
                 gin.sw_prio = 140;
                 gin.task_prio = 120 + kernel::PSELECT_CONSUMER_NICE;
                 const walkreplay::Verdict gv = walkreplay::walk_gate(gin);
-                gate_safe = gv.safe;
-                gate_field = gv.safe ? nullptr : gv.field;
-                /* pass7.1 (DIAGNOSIS16): the baseline-vs-hot rule. Pre-deposit
-                 * the armed fields read zero, so the identity falls back to the
-                 * legacy W0 waiter whose +0x40 prio word the spray builder
-                 * stamps with kernel::FAKE_WAITER_PRIO (140) - the pass7.0
-                 * sentinel contract was unsatisfiable AT THIS SITE (the deposit
-                 * plants 0xFFFFFFFF only after the gate ran) and vetoed every
-                 * arm (trial 70: constant 0x8c across 14 distinct pages, 0
-                 * requeues, stall). Accept exactly {sentinel, template prio} as
-                 * "our plant, not hot"; veto anything else (a live kernel node -
-                 * the S9 class); the replay keeps veto power for every other
-                 * layout finding - the wake continuation the template prio
-                 * itself provokes is downgraded by exact field+why signature
-                 * only (walk_replay.hpp: predeposit_prio_veto). */
+                /* pass7.1/pass7.2 (DIAGNOSIS16/17): the baseline-vs-hot rule.
+                 * Pre-deposit the armed fields read zero, so the identity falls
+                 * back to the legacy W0 waiter whose +0x40 prio word the spray
+                 * builder stamps with kernel::FAKE_WAITER_PRIO (140) - the
+                 * pass7.0 sentinel contract was unsatisfiable AT THIS SITE (the
+                 * deposit plants 0xFFFFFFFF only after the gate ran) and vetoed
+                 * every arm (trial 70). Baseline word ({sentinel, template}) =>
+                 * our plant, not hot: PROCEED, downgrading the replay's WAKE
+                 * CONTINUATION as a whole path - any of the four wake fields,
+                 * any why (trial 71: the pass7.1 single-signature whitelist was
+                 * built from the HOST-modeled shape and missed the device's
+                 * kernel-range wake-target load failure at wake_task->pi_lock,
+                 * 12/12 arms stalled). Any OTHER word = a live kernel node (the
+                 * S9 class) => veto, fail closed; findings outside the wake
+                 * closure stand and veto with their own field. */
                 /* Two-sided consistency: the hermetic walkreplay baseline word
                  * must stay the spray builder's stamp. */
                 static_assert(walkreplay::kPredepositTemplatePrio ==
                               static_cast<std::uint64_t>(
                                       kernel::FAKE_WAITER_PRIO));
-                if (walkreplay::predeposit_prio_veto(gv, gin.node_prio)) {
-                    gate_safe = false;
+                const bool gate_veto =
+                        walkreplay::predeposit_prio_veto(gv, gin.node_prio);
+                /* pass7.2 glue fix: the RULE is the decision. pass7.1 kept
+                 * gate_safe = gv.safe and only forced it false inside the veto
+                 * branch, so a DOWNGRADED (proceeding) baseline arm still hit
+                 * the ABORT below - the downgrade was dead at the glue level
+                 * (trials 70/71 never exercised it: both vetoed earlier). */
+                gate_safe = !gate_veto;
+                if (gate_veto) {
                     gate_field = walkreplay::predeposit_prio_baseline(
                                         gin.node_prio)
                                     ? gv.field        /* baseline: replay field */
                                     : "node->prio";   /* hot: fail closed */
+                } else {
+                    /* Proceed: a clean plant shows no field; a downgraded wake
+                     * finding keeps its field+why for trace diagnostics. */
+                    gate_field = gv.safe ? nullptr : gv.field;
                 }
                 (void) snprintf(
                         gateline, sizeof(gateline),
-                        "WALKGATE arm_id=%d verdict=%s field=%s "
+                        "WALKGATE arm_id=%d verdict=%s field=%s why=%s "
                         "src=predeposit node_prio=%016llx lock_root=%016llx "
                         "lock_owner=%016llx",
                         arm_id.load(), gate_safe ? "SAFE" : "UNSAFE",
                         gate_field ? gate_field : "-",
+                        gv.why ? gv.why : "-",
                         (unsigned long long) gin.node_prio,
                         (unsigned long long) gin.lock_root,
                         (unsigned long long) gin.lock_owner);
