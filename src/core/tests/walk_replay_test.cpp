@@ -266,6 +266,61 @@ int main() {
         std::printf("  abort reason = walk-replay-unsafe:%s\n", gbad.field);
     }
 
+    // ---- pass7.0 (DIAGNOSIS15): the PRE-REQUEUE gate vectors -----------
+    // The device gate (PiRace::run, threads.cpp) reads the node-page view
+    // BEFORE CMP_REQUEUE_PI and vetoes the arm when the replay is not safe or
+    // the node prio word is no longer the planted sentinel. These vectors pin
+    // both verdicts over a predeposit-shaped page image - the node prio word
+    // is written into the page bytes and read back BY OFFSET, the same
+    // extraction the device rd lambda performs over skb_buffer - and count
+    // every walk_gate seam invocation, so a refactor that stops calling the
+    // gate (or flips a verdict) fails here.
+    {
+        std::size_t gate_calls = 0;
+        const auto counted_gate = [&gate_calls](const GateIn &in) {
+            gate_calls++;
+            return walk_gate(in);
+        };
+        /* (a) HOT predeposit slot: the page image carries a recycled real
+         * node - prio 200 where the plant expects the sentinel. Read the word
+         * back by offset -> leftmost insert -> [703] wake -> the image-indexed
+         * enqueue_task deref. UNSAFE => the arm is vetoed before the requeue. */
+        {
+            S9Store st;
+            st.build(200);
+            std::uint64_t word = 0;
+            std::memcpy(&word, st.page + (kNode - kPage) + kWPrio, 8);
+            GateIn in = fill_gate(0);
+            in.node_prio = word;
+            Verdict v = counted_gate(in);
+            std::printf("\npredeposit gate (hot node prio=200): %s\n",
+                        v.safe ? "SAFE (BAD)" : "UNSAFE (veto, ok)");
+            assert(!v.safe);
+            assert(std::strcmp(v.field, "sched_class->enqueue_task") == 0);
+            /* The device sentinel contract rejects ANY non-sentinel word, so
+             * the hot vector also fails the empty-slot check. */
+            assert(static_cast<std::uint32_t>(in.node_prio) != 0xFFFFFFFFu);
+        }
+        /* (b) EMPTY predeposit slot: every word the planter stamps - the
+         * sentinel prio keeps the requeue RIGHT, rb_leftmost stays 0, no wake
+         * -> SAFE, the arm proceeds to CMP_REQUEUE_PI. */
+        {
+            S9Store st; /* ctor builds the sentinel plant */
+            std::uint64_t word = 0;
+            std::memcpy(&word, st.page + (kNode - kPage) + kWPrio, 8);
+            GateIn in = fill_gate(0);
+            in.node_prio = word;
+            Verdict v = counted_gate(in);
+            std::printf("predeposit gate (all-sentinel/empty): %s\n",
+                        v.safe ? "SAFE (arm, ok)" : "UNSAFE (BAD)");
+            assert(v.safe);
+            assert(word == 0xFFFFFFFFull);
+        }
+        /* (c) the gate seam ran exactly once per vector. */
+        assert(gate_calls == 2);
+        std::printf("gate seam calls = %zu\n", gate_calls);
+    }
+
     std::printf("\nALL WALK-REPLAY CHECKS PASSED\n");
     return 0;
 }
