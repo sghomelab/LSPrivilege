@@ -297,8 +297,9 @@ int main() {
                         v.safe ? "SAFE (BAD)" : "UNSAFE (veto, ok)");
             assert(!v.safe);
             assert(std::strcmp(v.field, "sched_class->enqueue_task") == 0);
-            /* The device sentinel contract rejects ANY non-sentinel word, so
-             * the hot vector also fails the empty-slot check. */
+            /* pass7.1: the hot word is vetoed by the baseline rule (neither
+             * the template prio nor the sentinel - see the pass7.1 section
+             * below); the replay finding stays pinned here. */
             assert(static_cast<std::uint32_t>(in.node_prio) != 0xFFFFFFFFu);
         }
         /* (b) EMPTY predeposit slot: every word the planter stamps - the
@@ -318,6 +319,126 @@ int main() {
         }
         /* (c) the gate seam ran exactly once per vector. */
         assert(gate_calls == 2);
+        std::printf("gate seam calls = %zu\n", gate_calls);
+    }
+
+    // ---- pass7.1 (DIAGNOSIS16): the pre-deposit baseline-vs-hot rule -----
+    // Trial 70: the pass7.0 sentinel clause vetoed EVERY arm because the
+    // pre-deposit fallback identity (legacy W0) carries the spray template's
+    // deterministic prio stamp (kernel::FAKE_WAITER_PRIO = 140), not the
+    // deposited sentinel - the contract was unsatisfiable at that site and
+    // stalled the exploit (0 SAFE / 14 UNSAFE, constant 0x8c). These vectors
+    // pin the replacement rule over the SAME offset-readback extraction +
+    // counting seam: baseline word => proceed, hot word => veto, sentinel =>
+    // proceed, and a baseline word does NOT disarm the replay for any OTHER
+    // finding. Device trigger model: task_prio = 120 + PSELECT_CONSUMER_NICE.
+    {
+        constexpr std::int32_t kDeviceTaskPrio =
+                139; /* 120 + kernel::PSELECT_CONSUMER_NICE (threads.cpp gate) */
+        std::size_t gate_calls = 0;
+        const auto counted_gate = [&gate_calls](const GateIn &in) {
+            gate_calls++;
+            return walk_gate(in);
+        };
+        /* (d) BASELINE word: the spray builder's W0 stamp (140). The replay
+         * ALONE still rejects it - trigger prio 139 < 140 sorts the requeue
+         * LEFT -> leftmost insert -> the modeled wake continuation reports
+         * sched_class->enqueue_task image-indexed - and that is exactly why
+         * the rule exists: on the live trigger task the wake is the ordinary
+         * PI propagation wake, so the exact signature is downgraded and the
+         * arm proceeds. */
+        {
+            S9Store st;
+            st.build(static_cast<std::uint32_t>(kPredepositTemplatePrio));
+            std::uint64_t word = 0;
+            std::memcpy(&word, st.page + (kNode - kPage) + kWPrio, 8);
+            assert(word == kPredepositTemplatePrio);
+            GateIn in = fill_gate(0);
+            in.node_prio = word;
+            in.task_prio = kDeviceTaskPrio;
+            Verdict v = counted_gate(in);
+            std::printf("\npredeposit rule (baseline prio=%llu): replay=%s "
+                        "field=%s -> %s\n",
+                        (unsigned long long) word,
+                        v.safe ? "SAFE" : "UNSAFE",
+                        v.field ? v.field : "-",
+                        predeposit_prio_veto(v, word) ? "VETO (BAD)"
+                                                      : "proceed (ok)");
+            assert(!v.safe);
+            assert(v.field != nullptr &&
+                   std::strcmp(v.field, "sched_class->enqueue_task") == 0);
+            assert(v.why != nullptr && std::strcmp(v.why, "image-indexed") == 0);
+            assert(predeposit_prio_baseline(word));
+            assert(!predeposit_prio_veto(v, word)); /* baseline => proceed */
+        }
+        /* (e) HOT word: a recycled real node (prio 200, the gl68/69 S9
+         * value). Neither baseline nor sentinel => veto; the S9-class power
+         * is kept. */
+        {
+            S9Store st;
+            st.build(200);
+            std::uint64_t word = 0;
+            std::memcpy(&word, st.page + (kNode - kPage) + kWPrio, 8);
+            GateIn in = fill_gate(0);
+            in.node_prio = word;
+            in.task_prio = kDeviceTaskPrio;
+            Verdict v = counted_gate(in);
+            std::printf("predeposit rule (hot prio=%llu): replay=%s -> %s\n",
+                        (unsigned long long) word,
+                        v.safe ? "SAFE (BAD)" : "UNSAFE (ok)",
+                        predeposit_prio_veto(v, word) ? "VETO (ok)"
+                                                      : "proceed (BAD)");
+            assert(!predeposit_prio_baseline(word));
+            assert(predeposit_prio_veto(v, word)); /* hot => veto */
+        }
+        /* (f) SENTINEL word: the deposited-slot contract. Right insert ->
+         * leftmost stays 0 -> no wake: the replay is SAFE and the rule
+         * proceeds (the pass7.0 vector (b) verdict, re-pinned at the device
+         * trigger prio). */
+        {
+            S9Store st; /* ctor builds the sentinel plant */
+            std::uint64_t word = 0;
+            std::memcpy(&word, st.page + (kNode - kPage) + kWPrio, 8);
+            assert(word == 0xFFFFFFFFull);
+            GateIn in = fill_gate(0);
+            in.node_prio = word;
+            in.task_prio = kDeviceTaskPrio;
+            Verdict v = counted_gate(in);
+            std::printf("predeposit rule (sentinel): replay=%s -> %s\n",
+                        v.safe ? "SAFE (ok)" : "UNSAFE (BAD)",
+                        predeposit_prio_veto(v, word) ? "VETO (BAD)"
+                                                      : "proceed (ok)");
+            assert(v.safe);
+            assert(predeposit_prio_baseline(word));
+            assert(!predeposit_prio_veto(v, word));
+        }
+        /* (g) A baseline word does NOT disarm the replay: same page, but the
+         * lock root points into the USER range -> the enqueue descent faults
+         * at entry->prio BEFORE any prio sort can matter. The veto keeps the
+         * replay's field: layout findings stand next to the baseline rule. */
+        {
+            S9Store st;
+            st.build(static_cast<std::uint32_t>(kPredepositTemplatePrio));
+            std::uint64_t word = 0;
+            std::memcpy(&word, st.page + (kNode - kPage) + kWPrio, 8);
+            GateIn in = fill_gate(0);
+            in.node_prio = word;
+            in.task_prio = kDeviceTaskPrio;
+            in.lock_root = 0x00000059c15ea160ULL; /* user-range pointer */
+            Verdict v = counted_gate(in);
+            std::printf("predeposit rule (baseline + foreign lock root): "
+                        "replay=%s field=%s -> %s\n",
+                        v.safe ? "SAFE (BAD)" : "UNSAFE (ok)",
+                        v.field ? v.field : "?",
+                        predeposit_prio_veto(v, word) ? "VETO (ok)"
+                                                      : "proceed (BAD)");
+            assert(!v.safe);
+            assert(v.field != nullptr &&
+                   std::strcmp(v.field, "entry->prio") == 0);
+            assert(predeposit_prio_veto(v, word)); /* other finding stands */
+        }
+        /* (h) the gate seam ran exactly once per vector. */
+        assert(gate_calls == 4);
         std::printf("gate seam calls = %zu\n", gate_calls);
     }
 
