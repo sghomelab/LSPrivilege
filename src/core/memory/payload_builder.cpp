@@ -400,6 +400,12 @@ namespace ghostlock::memory {
         return v;
     }
 
+    std::size_t rt_mutex_plant_buf_off(
+            std::uintptr_t kernel_va, std::uintptr_t page_base,
+            long long payload_delta) noexcept {
+        return plant_buf_off(kernel_va - page_base, payload_delta);
+    }
+
     int32_t payload_builder_fixed_vector_test(void) {
         static const struct {
             uintptr_t target;

@@ -198,6 +198,15 @@ namespace ghostlock::memory {
     [[nodiscard]] std::uint64_t rt_mutex_plant_rb_leftmost(
             std::span<const std::byte> chunk, const RtMutexPlantSpec &spec,
             bool *valid) noexcept;
+
+    /* pass6.9 (DIAGNOSIS14): the planter's kernel-VA -> chunk-relative buffer
+     * offset mapping, exposed so the walk-replay pre-fire gate can read a
+     * planted word (the lock header / sentinel node) at its buffer offset from
+     * the deposit page. `kernel_va` is the word's kernel VA, `page_base` the
+     * sprayed chunk base, `payload_delta` the active kernel=(buf+delta) shift. */
+    [[nodiscard]] std::size_t rt_mutex_plant_buf_off(
+            std::uintptr_t kernel_va, std::uintptr_t page_base,
+            long long payload_delta) noexcept;
 } // namespace ghostlock::memory
 
 namespace ghostlock::memory {
