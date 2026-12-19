@@ -1,0 +1,271 @@
+// pass6.9 (DIAGNOSIS14): walk-replay host tool. Replays the REAL
+// rt_mutex_adjust_prio_chain over a memory model built from the gl-trace's
+// planted pointers + HEXMAP page bytes + the kernel-image range.
+//
+//   S9 = the pass6.8 crash (page ours/healthy, walk dereferenced a planted
+//        field that is not walk-safe).
+//   S7 = a pass6.6 crash attempt (PLANT_RECYCLED lock_header class).
+//
+// H-A / H-B determination (see DIAGNOSIS14.md):
+//   The lock header is the ONLY window covered by the S9 HEXMAP (buffer
+//   0x2e80 -> kernel 0x2000: {wait_lock=0, root=node, leftmost=0, owner=0}).
+//   The node (0x3a00), fake_task (0x400), fake_w0 (0x300) and stack-waiter
+//   bytes are NOT in any HEXMAP window, so the sim loads them from the
+//   route/deposit POINTER LINES - the forbidden trust (H-B). The sim also
+//   historically used placeholder task offsets and skipped the wake
+//   continuation (H-A). This tool loads the real bytes where they exist,
+//   models the wake continuation at real task offsets, and proves the finding
+//   by flipping node->prio so the requeue inserts leftmost -> [703] wake fires
+//   -> wake_up_process(init_task) -> image-indexed task->pi_lock deref.
+#include "race/walk_replay.hpp"
+
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+using namespace ghostlock::walkreplay;
+
+namespace {
+    /* S9 planted graph (from the trace route/deposit/RTMXHDR lines). */
+    constexpr std::uint64_t kPage = 0xffffff88e0630000ULL;
+    constexpr std::uint64_t kIn0 = 0xffffff88e0630100ULL;
+    constexpr std::uint64_t kFakeTask = 0xffffff88e0630400ULL;
+    constexpr std::uint64_t kLock = 0xffffff88e0632000ULL;
+    constexpr std::uint64_t kNode = 0xffffff88e0633a00ULL;
+    constexpr std::uint64_t kInitTask = 0xffffff802a79be80ULL; /* IMAGE */
+    constexpr std::uint64_t kOut0 = 0xffffff802aa42b90ULL;     /* IMAGE */
+    constexpr std::uint64_t kImgBase = 0xffffff8028000000ULL;
+    constexpr std::uint64_t kImgEnd = 0xffffff8038000000ULL;
+    constexpr std::uint64_t kStackWaiter = 0xffffff87dd8cca00ULL;
+    constexpr std::uint64_t kRealTask = 0xffffff87dd8c8000ULL;
+
+    void put64(std::uint8_t *b, std::size_t off, std::uint64_t v) {
+        std::memcpy(b + off, &v, 8);
+    }
+
+    /* Backing store for the spray page (caller-owned so Mem can point at it). */
+    struct S9Store {
+        std::uint8_t page[0x8000];
+        std::uint8_t sw[0x60];
+        std::uint8_t rt[0xB00];  /* large enough for pi_lock@0x9EC + pi_blocked_on@0xA18 */
+        std::uint8_t img[16]; /* placeholder backing for the Image region */
+        /* node->prio word - the ONE byte the finding turns on. Overridable so a
+         * negative test can flip it. */
+        S9Store() {
+            std::memset(page, 0, sizeof(page));
+            std::memset(sw, 0, sizeof(sw));
+            std::memset(rt, 0, sizeof(rt));
+            std::memset(img, 0, sizeof(img));
+            build(0xFFFFFFFFu); /* sentinel prio: the pass6.7 layout */
+        }
+        void build(std::uint32_t node_prio) {
+            /* lock header @ kernel 0x2000. Real HEXMAP bytes (buffer 0x2e80):
+             * wait_lock=0, rb_root=node, rb_leftmost=0, owner=0. */
+            put64(page, 0x2000 + kLockWaitLock, 0);
+            put64(page, 0x2000 + kLockRoot, kNode);
+            put64(page, 0x2000 + kLockLeftmost, 0);
+            put64(page, 0x2000 + kLockOwner, 0);
+            /* sentinel node @ kernel 0x3a00 (NOT in HEXMAP: from pointer lines). */
+            put64(page, 0x3a00 + kWParentColor, 1);
+            put64(page, 0x3a00 + kWRight, 0);
+            put64(page, 0x3a00 + kWLeft, 0);
+            put64(page, 0x3a00 + 0x18, kNode + 0x18);
+            put64(page, 0x3a00 + kWTask, kInitTask);
+            put64(page, 0x3a00 + kWLock, kLock);
+            put64(page, 0x3a00 + kWPrio, node_prio);
+            put64(page, 0x3a00 + kWDeadline, 0);
+            /* the W1 relink node in0 @ kernel 0x100: children 0. */
+            /* fake_task @ kernel 0x400: only usage/prio/pi_lock/pi_blocked_on
+             * are planted by the planter - state and sched_class are NOT. */
+            put64(page, 0x400 + 0x40, 0x100); /* usage */
+            /* state (0x00) and sched_class (0x18) intentionally left 0 here
+             * only to show the model; the real planter leaves them as canary. */
+            /* deposited stack waiter (kernel stack). */
+            put64(sw, kWParentColor, kIn0);
+            put64(sw, kWRight, 0);
+            put64(sw, kWLeft, kOut0);
+            put64(sw, 0x18, kStackWaiter + 0x18);
+            put64(sw, kWTask, kInitTask); /* ->task = init_task (IMAGE) */
+            put64(sw, kWLock, kLock);
+            put64(sw, kWPrio, 140);
+            put64(sw, kWDeadline, 0);
+            /* real trigger target. */
+            put64(rt, kTPiBlockedOn, kStackWaiter);
+            put64(rt, kTPrio, 121);
+            put64(rt, kTDlDeadline, 0);
+            put64(rt, kTPiLock, 0);
+        }
+    };
+
+    void add_s9(Mem &m, S9Store &st) {
+        m.add_region(kPage, kPage + 0x8000, Klass::Bytes, st.page, sizeof(st.page));
+        m.add_region(kStackWaiter, kStackWaiter + 0x60, Klass::Bytes, st.sw, sizeof(st.sw));
+        m.add_region(kRealTask, kRealTask + sizeof(st.rt), Klass::RealTask, st.rt, sizeof(st.rt));
+        m.add_region(kImgBase, kImgEnd, Klass::Image, st.img, sizeof(st.img));
+    }
+
+    /* S7: pass6.6 recycled-header attempt - the lock header window is foreign. */
+    struct S7Store {
+        std::uint8_t page[0x8000];
+        std::uint8_t sw[0x60];
+        std::uint8_t rt[0xB00];
+        std::uint8_t img[16];
+        S7Store() {
+            std::memset(page, 0, sizeof(page));
+            std::memset(sw, 0, sizeof(sw));
+            std::memset(rt, 0, sizeof(rt));
+            std::memset(img, 0, sizeof(img));
+            put64(sw, kTPiBlockedOn, kStackWaiter);
+            put64(sw, kWLock, kLock);
+            put64(rt, kTPiBlockedOn, kStackWaiter);
+            put64(rt, kTPrio, 121);
+            put64(rt, kTPiLock, 0);
+        }
+    };
+    void add_s7(Mem &m, S7Store &st) {
+        m.add_region(kPage, kPage + 0x8000, Klass::Bytes, st.page, sizeof(st.page));
+        m.add_region(kLock, kLock + 0x20, Klass::Unknown, nullptr, 0); /* recycled */
+        m.add_region(kStackWaiter, kStackWaiter + 0x60, Klass::Bytes, st.sw, sizeof(st.sw));
+        m.add_region(kRealTask, kRealTask + sizeof(st.rt), Klass::RealTask, st.rt, sizeof(st.rt));
+        m.add_region(kImgBase, kImgEnd, Klass::Image, st.img, sizeof(st.img));
+    }
+
+    /* Fill a Part-3 GateIn from the S9 planted graph. `node_prio` is the ONE
+     * word the finding turns on: 0xFFFFFFFF (sentinel, pass6.7 layout) sorts the
+     * waiter right -> SAFE; a value > waiter->prio (121) sorts it leftmost ->
+     * [703] wake -> image-indexed crash. */
+    GateIn fill_gate(std::uint32_t node_prio) {
+        GateIn in{};
+        in.task_va = kRealTask;
+        in.stack_waiter_va = kStackWaiter;
+        in.lock_va = kLock;
+        in.node_va = kNode;
+        in.in0_va = kIn0;
+        in.img_base = kImgBase;
+        in.img_end = kImgEnd;
+        in.lock_wait_lock = 0;
+        in.lock_root = kNode;
+        in.lock_leftmost = 0;
+        in.lock_owner = 0;
+        in.node_pc = 1;
+        in.node_right = 0;
+        in.node_left = 0;
+        in.node_task = kInitTask;
+        in.node_lock = kLock;
+        in.node_prio = node_prio;
+        in.sw_pc = kIn0;
+        in.sw_right = 0;
+        in.sw_left = kOut0;
+        in.sw_task = kInitTask;
+        in.sw_lock = kLock;
+        in.sw_prio = 140;
+        in.task_prio = 121;
+        return in;
+    }
+
+    void dump(const Verdict &v, const Mem &m) {
+        std::printf("  verdict=%s nsteps=%zu\n", v.safe ? "SAFE" : "UNSAFE", m.nsteps);
+        if (!v.safe) {
+            std::printf("  FINDING field=%s va=%016llx val=%016llx why=%s src=%s\n",
+                        v.field ? v.field : "?", (unsigned long long) v.va,
+                        (unsigned long long) v.val, v.why ? v.why : "?",
+                        v.src ? v.src : "?");
+        }
+        for (std::size_t i = 0; i < m.nsteps; i++) {
+            const Step &s = m.steps[i];
+            std::printf("    %-28s %-16s va=%016llx val=%016llx %s\n",
+                        s.field ? s.field : "?", s.src ? s.src : "?",
+                        (unsigned long long) s.va, (unsigned long long) s.val,
+                        s.status ? s.status : "?");
+        }
+    }
+} // namespace
+
+int main() {
+    // ---- S9: the pass6.8 crash replay (as-captured bytes) ----
+    Verdict s9;
+    {
+        S9Store st;
+        Mem m;
+        add_s9(m, st);
+        s9 = replay(m, kRealTask, kRealTask);
+        std::printf("S9 replay (as captured): %s\n", s9.safe ? "SAFE" : "UNSAFE");
+        dump(s9, m);
+    }
+
+    std::printf("\n");
+
+    // ---- S7: the pass6.6 recycled-header replay ----
+    {
+        S7Store st;
+        Mem m;
+        add_s7(m, st);
+        Verdict v = replay(m, kRealTask, kRealTask);
+        std::printf("S7 replay (recycled header): %s\n", v.safe ? "SAFE" : "UNSAFE");
+        dump(v, m);
+    }
+
+    std::printf("\n");
+
+    // ---- (h) the S9 crash reproduction: flip node->prio so the requeue
+    //      inserts LEFTMOST -> [703] wake fires -> wake_up_process(init_task)
+    //      -> image-indexed task->pi_lock. This is THE finding. ----
+    {
+        S9Store st;
+        st.build(200); /* node->prio = 200 > waiter->prio 121 => left insert */
+        Mem m;
+        add_s9(m, st);
+        Verdict v = replay(m, kRealTask, kRealTask);
+        std::printf("S9 crash-repro (node.prio=200): %s\n", v.safe ? "SAFE" : "UNSAFE");
+        dump(v, m);
+        assert(!v.safe);
+        /* THE finding: the [704] wake fires wake_up_process(init_task) -> the
+         * image-indexed sched_class->enqueue_task deref. Pin the exact field. */
+        assert(v.field != nullptr);
+        assert(std::strcmp(v.field, "sched_class->enqueue_task") == 0);
+        assert(std::strcmp(v.why, "image-indexed") == 0);
+    }
+
+    // ---- negative test: flip a field that IS on the read path ----
+    {
+        S9Store st;
+        Mem m;
+        add_s9(m, st);
+        /* node.rb_right (0x3a08) is read by the enqueue descent (goes RIGHT).
+         * Flip it to a user pointer -> the descent follows it -> unsafe:user. */
+        for (std::size_t i = 0; i < m.nregions; i++) {
+            if (m.regions[i].lo == kPage) {
+                std::uint64_t bad = 0x00000059c15ea160ULL;
+                std::memcpy(const_cast<std::uint8_t *>(m.regions[i].bytes) +
+                                    0x3a00 + kWRight,
+                            &bad, 8);
+            }
+        }
+        Verdict v = replay(m, kRealTask, kRealTask);
+        std::printf("\nnegative (corrupt node.rb_right=user): %s\n",
+                    v.safe ? "SAFE (BAD)" : "UNSAFE (ok)");
+        assert(!v.safe);
+    }
+
+    // ---- Part 3: the on-device pre-fire gate (walk_gate) ---------------
+    // The gate runs the SAME replay over the deposit words with NO step buffer
+    // and NO heap. Sentinel layout must gate SAFE (fire); the leftmost-insert
+    // layout must gate UNSAFE at the wake deref (abort, do not fire).
+    {
+        Verdict gsafe = walk_gate(fill_gate(0xFFFFFFFFu));
+        std::printf("\ngate (node.prio=sentinel): %s\n",
+                    gsafe.safe ? "SAFE (fire)" : "UNSAFE (abort)");
+        assert(gsafe.safe);
+
+        Verdict gbad = walk_gate(fill_gate(200));
+        std::printf("gate (node.prio=200): %s\n",
+                    gbad.safe ? "SAFE (BAD)" : "UNSAFE (abort, ok)");
+        assert(!gbad.safe);
+        assert(std::strcmp(gbad.field, "sched_class->enqueue_task") == 0);
+        std::printf("  abort reason = walk-replay-unsafe:%s\n", gbad.field);
+    }
+
+    std::printf("\nALL WALK-REPLAY CHECKS PASSED\n");
+    return 0;
+}

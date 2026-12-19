@@ -123,7 +123,7 @@ NATIVE_HOST_TESTS := \
   runtime_paths_test handoff_probe_test victim_context_test \
   run_state_test address_space_test cpp_link_probe_test \
   write_guard_test trial_log_test trigger_guard_test trial_signal_test \
-  rt_mutex_plant_test plant_canary_test walk_sim_test
+  rt_mutex_plant_test plant_canary_test walk_sim_test walk_replay_test
 
 native-host-tests: $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS))
 	@status=0; for test in $^; do $$test || status=1; done; exit $$status
@@ -216,6 +216,10 @@ $(HOST_BUILD_DIR)/plant_canary_test: core/tests/plant_canary_test.cpp core/attac
 $(HOST_BUILD_DIR)/walk_sim_test: core/tests/walk_sim_test.cpp core/attack/write_guard.hpp core/memory/payload_builder.cpp core/memory/payload_builder.h core/race/trigger_guard.hpp
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/walk_sim_test.cpp core/memory/payload_builder.cpp -o $@
+
+$(HOST_BUILD_DIR)/walk_replay_test: core/tests/walk_replay_test.cpp core/race/walk_replay.hpp
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/walk_replay_test.cpp -o $@
 
 $(HOST_BUILD_DIR)/native_resource_test: core/tests/native_resource_test.cpp core/support/native_resource.cpp core/support/native_resource.hpp core/support/native_result.hpp
 	@mkdir -p $(HOST_BUILD_DIR)
