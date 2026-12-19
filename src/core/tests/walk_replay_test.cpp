@@ -346,7 +346,9 @@ int main() {
          * sched_class->enqueue_task image-indexed - and that is exactly why
          * the rule exists: on the live trigger task the wake is the ordinary
          * PI propagation wake, so the exact signature is downgraded and the
-         * arm proceeds. */
+         * arm proceeds. (pass7.2/DIAGNOSIS17: the downgrade generalized from
+         * this single signature to the whole WalkPhase::WakeContinuation
+         * closure - this vector's finding stays inside it.) */
         {
             S9Store st;
             st.build(static_cast<std::uint32_t>(kPredepositTemplatePrio));
@@ -439,6 +441,130 @@ int main() {
         }
         /* (h) the gate seam ran exactly once per vector. */
         assert(gate_calls == 4);
+        std::printf("gate seam calls = %zu\n", gate_calls);
+    }
+
+    // ---- pass7.2 (DIAGNOSIS17): device-shape wake-load regression ----------
+    // Trial 71 (pass7.1 head e872ed92): the prio rule passed (node_prio=0x8c
+    // baseline on every arm) but 12/12 arms STILL vetoed at
+    // field=wake_task->pi_lock. Root cause: the whitelist was built from the
+    // HOST-modeled signature - fill_gate parks the wake target (init_task)
+    // inside the WIDE image window, so the wake walk completes all three loads
+    // and dies at the image-indexed sched_class->enqueue_task deref. On the
+    // DEVICE the template carries REAL kernel-range task pointers, so the wake
+    // walk dies at a LOAD (wake_task->pi_lock, why=unknown) - a different
+    // field+why the single-signature whitelist does not cover. pass7.2 tags
+    // the wake continuation as a PATH (WalkPhase::WakeContinuation) and
+    // downgrades the whole closure on a baseline word. These vectors pin the
+    // device shape end-to-end through walk_gate plus the full closure at the
+    // decision layer.
+    {
+        constexpr std::int32_t kDeviceTaskPrio =
+                139; /* 120 + kernel::PSELECT_CONSUMER_NICE (threads.cpp gate) */
+        std::size_t gate_calls = 0;
+        const auto counted_gate = [&gate_calls](const GateIn &in) {
+            gate_calls++;
+            return walk_gate(in);
+        };
+        /* Device-shape GateIn factory: baseline-capable prio word + the wake
+         * target parked at the base of a NARROW image window covering +0x00
+         * (state) ONLY. The state load succeeds as an image load; the NEXT
+         * wake load (pi_lock at +0x9EC) falls outside every region -> a kernel
+         * -range load failure: field=wake_task->pi_lock, why=unknown - the
+         * exact trial-71 signature. sw_left=0 keeps the rb_erase leaf layout
+         * off the narrowed window (its case-2 target kOut0 lives in the image
+         * range under the default fill_gate layout). */
+        const auto device_shape = [](std::uint64_t prio) {
+            GateIn in = fill_gate(0);
+            in.node_prio = prio;
+            in.task_prio = kDeviceTaskPrio;
+            in.sw_task = kInitTask;     /* template-carried wake target */
+            in.sw_left = 0;             /* leaf: erase stays off the window */
+            in.img_base = kInitTask;    /* narrow window: covers +0x00 only */
+            in.img_end = kInitTask + 8;
+            return in;
+        };
+        /* (i) BASELINE word + device-shape wake load failure: the replay is
+         * UNSAFE at wake_task->pi_lock (tagged WakeContinuation) and the rule
+         * PROCEEDS - this is the trial-71 stall regression. */
+        {
+            GateIn in = device_shape(kPredepositTemplatePrio);
+            Verdict v = counted_gate(in);
+            std::printf("\npredeposit rule (device-shape baseline): "
+                        "replay=%s field=%s why=%s phase=%s -> %s\n",
+                        v.safe ? "SAFE" : "UNSAFE",
+                        v.field ? v.field : "-",
+                        v.why ? v.why : "-",
+                        v.phase == WalkPhase::WakeContinuation ? "wake" : "main",
+                        predeposit_prio_veto(v, in.node_prio) ? "VETO (BAD)"
+                                                              : "proceed (ok)");
+            assert(!v.safe);
+            assert(v.field != nullptr &&
+                   std::strcmp(v.field, "wake_task->pi_lock") == 0);
+            assert(v.why != nullptr && std::strcmp(v.why, "unknown") == 0);
+            assert(v.phase == WalkPhase::WakeContinuation);
+            assert(predeposit_prio_baseline(in.node_prio));
+            assert(!predeposit_prio_veto(v, in.node_prio)); /* closure => proceed */
+        }
+        /* (ii) Same device shape, HOT word (200): the closure must NOT rescue a
+         * hot node - veto regardless of the (still unsafe) replay verdict. */
+        {
+            GateIn in = device_shape(200);
+            Verdict v = counted_gate(in);
+            std::printf("predeposit rule (device-shape hot): replay=%s "
+                        "-> %s\n",
+                        v.safe ? "SAFE (BAD)" : "UNSAFE (ok)",
+                        predeposit_prio_veto(v, in.node_prio) ? "VETO (ok)"
+                                                              : "proceed (BAD)");
+            assert(!v.safe);
+            assert(v.field != nullptr &&
+                   std::strcmp(v.field, "wake_task->pi_lock") == 0);
+            assert(!predeposit_prio_baseline(in.node_prio));
+            assert(predeposit_prio_veto(v, in.node_prio)); /* hot => veto */
+        }
+        /* (iii) Decision-layer closure matrix: EVERY wake-continuation field
+         * with ANY why proceeds on BOTH baseline words and vetoes on a hot
+         * word; non-wake findings - including the near-miss task->pi_lock and
+         * the top_waiter->task hop that selects the wake target - stand even
+         * on a baseline word. Pins the WHOLE closure, not one member, and the
+         * why-independence the device shape requires. */
+        {
+            const char *wake_fields[] = {"wake_task->state", "wake_task->pi_lock",
+                                         "wake_task->sched_class",
+                                         "sched_class->enqueue_task"};
+            const char *whys[] = {"unknown", "image-indexed", "user"};
+            const char *main_fields[] = {"entry->prio", "task->pi_lock",
+                                         "top_waiter->task",
+                                         "lock->waiters.rb_node"};
+            std::size_t cases = 0;
+            for (const char *f : wake_fields)
+                for (const char *w : whys) {
+                    Verdict v{};
+                    v.safe = false;
+                    v.field = f;
+                    v.why = w;
+                    v.phase = WalkPhase::WakeContinuation;
+                    assert(!predeposit_prio_veto(v, kPredepositTemplatePrio));
+                    assert(!predeposit_prio_veto(v, 0xFFFFFFFFull));
+                    assert(predeposit_prio_veto(v, 200));
+                    cases += 3;
+                }
+            for (const char *f : main_fields) {
+                Verdict v{};
+                v.safe = false;
+                v.field = f;
+                v.why = "unknown";
+                v.phase = WalkPhase::Main;
+                assert(predeposit_prio_veto(v, kPredepositTemplatePrio));
+                assert(predeposit_prio_veto(v, 0xFFFFFFFFull));
+                cases += 2;
+            }
+            Verdict clean{}; /* safe verdict: baseline proceeds */
+            assert(!predeposit_prio_veto(clean, kPredepositTemplatePrio));
+            std::printf("closure matrix cases = %zu\n", cases);
+        }
+        /* (iv) the gate seam ran once per end-to-end vector. */
+        assert(gate_calls == 2);
         std::printf("gate seam calls = %zu\n", gate_calls);
     }
 
