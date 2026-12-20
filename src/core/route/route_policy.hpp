@@ -76,6 +76,13 @@ namespace ghostlock::route {
 
     struct SelectPolicy : RoutePolicyDefaults {
         static constexpr RouteKind kind = RouteKind::SelectStack;
+#if defined(__ANDROID__)
+        /* pass12 (PR#960 fix 2): the compact select waiter also writes
+         * target+8, so W2 needs the same init_cred+8 repair multicast has.
+         * Host builds keep the neutral default (route_policy_test asserts
+         * it stays false off-Android). */
+        static constexpr bool w2_fast_repair = true;
+#endif
 
         static bool supported(const profile::TargetProfile &profile) noexcept {
             return profile.supports(kind);
@@ -84,6 +91,17 @@ namespace ghostlock::route {
         static RouteStatus run(const memory::WriteRequest *request) {
             return do_pselect_fake_lock_route(request);
         }
+
+#if defined(__ANDROID__)
+        /* Same W2b repair contract as MulticastPolicy: declared here, defined
+         * in select_stack_route.cpp (Android-only implementation unit).
+         * noinline keeps LTO from collapsing the middleware boundary. */
+        [[gnu::noinline]] static bool w2_fast_repair_prebuild(
+            session::ExploitSession &exploit_session) noexcept;
+
+        [[gnu::noinline]] static bool w2_fast_repair_activate(
+            session::ExploitSession &exploit_session) noexcept;
+#endif
     };
 
     struct TcpPolicy : RoutePolicyDefaults {
