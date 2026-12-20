@@ -45,6 +45,7 @@
 #include "attack/write_guard.hpp"
 #include "memory/payload_builder.h"
 #include "race/trigger_guard.hpp"
+#include "race/walk_replay.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -681,6 +682,82 @@ int32_t main() {
         assert(r.exit == Exit::OwnerExit);
         assert(!r.woke);
         assert(m.faults == 0);
+    }
+
+    /* (i) pass9 (DIAGNOSIS21): the full-chain containment gate over a
+     * synthetic page in THIS sim's address neighborhood - the integration
+     * seam between the planted-page reader shape (range-check before the
+     * offset map, fail closed on foreign VAs) and walkreplay::full_chain_gate.
+     * Vector 1: the production-shape chain (stamped owner=0) comes back ok at
+     * exactly one hop with the exact ok stamp. Vector 2: the trial-75 class -
+     * hop 1 valid, the task's pi_wait-list head carries an out-of-extent
+     * garbage VA -> bad, stamped link=2 field=pi_lock. */
+    {
+        constexpr std::uint64_t kCPage = 0xffffff8810000000ULL;
+        constexpr std::uint64_t kCLock = kCPage + 0x2000;
+        constexpr std::uint64_t kCTask = kCPage + 0x3000;
+        constexpr std::uint64_t kGarbage = 0x5dd7376720ULL; /* trial-74 x8 */
+        struct CPage {
+            std::uint8_t bytes[0x8000];
+            CPage() { std::memset(bytes, 0, sizeof(bytes)); }
+            void w(std::uint64_t va, std::size_t off, std::uint64_t v) {
+                std::memcpy(bytes + static_cast<std::size_t>(va - kCPage) + off,
+                            &v, 8);
+            }
+            bool rd(std::uint64_t va, std::size_t off,
+                    std::uint64_t &out) const {
+                if (va < kCPage || va >= kCPage + sizeof(bytes)) return false;
+                const std::size_t o =
+                        static_cast<std::size_t>(va - kCPage) + off;
+                if (o + sizeof(out) > sizeof(bytes)) return false;
+                std::memcpy(&out, bytes + o, sizeof(out));
+                return true;
+            }
+        };
+        {
+            CPage cp;
+            cp.w(kCLock, ghostlock::walkreplay::kLockOwner, 0);
+            const auto rd = [&cp](std::uint64_t va, std::size_t off,
+                                  std::uint64_t &out) {
+                return cp.rd(va, off, out);
+            };
+            const ghostlock::walkreplay::FullChainVerdict v =
+                    ghostlock::walkreplay::full_chain_gate(
+                            kCLock, rd, kCPage, kCPage + 0x8000);
+            char line[256];
+            ghostlock::walkreplay::full_chain_stamp_line(line, sizeof(line),
+                                                         "requeue", v, kCPage,
+                                                         kCPage + 0x8000);
+            std::printf("pass9 full-chain (sim, contained): %s\n", line);
+            assert(v.ok && v.hops == 1);
+            assert(std::strcmp(line,
+                               "DIAGNOSIS21 entry=requeue hops=1 verdict=ok") ==
+                   0);
+        }
+        {
+            CPage cp;
+            cp.w(kCLock, ghostlock::walkreplay::kLockOwner, kCTask);
+            cp.w(kCTask, ghostlock::walkreplay::kTPiBlockedOn, kGarbage);
+            const auto rd = [&cp](std::uint64_t va, std::size_t off,
+                                  std::uint64_t &out) {
+                return cp.rd(va, off, out);
+            };
+            const ghostlock::walkreplay::FullChainVerdict v =
+                    ghostlock::walkreplay::full_chain_gate(
+                            kCLock, rd, kCPage, kCPage + 0x8000);
+            char line[256];
+            ghostlock::walkreplay::full_chain_stamp_line(line, sizeof(line),
+                                                         "sched_setattr", v,
+                                                         kCPage, kCPage + 0x8000);
+            std::printf("pass9 full-chain (sim, hop-2 garbage): %s\n", line);
+            assert(!v.ok);
+            assert(v.fail.field != nullptr &&
+                   std::strcmp(v.fail.field, "pi_lock") == 0);
+            assert(v.fail.value == kGarbage);
+            assert(v.fail.link == 2);
+            assert(std::strstr(line, "verdict=bad") != nullptr);
+            assert(std::strstr(line, "field=pi_lock") != nullptr);
+        }
     }
 
     return 0;

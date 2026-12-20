@@ -796,6 +796,299 @@ int main() {
         std::printf("plus38 gate seam calls = %zu\n", gate_calls);
     }
 
+    // ---- pass9 (DIAGNOSIS21): full-chain containment vectors ---------------
+    // Trial 75: both DIAGNOSIS20 single-hop stamps returned verdict=ok, yet the
+    // sched_setattr walk still died deeper (x8=0x5dd7376720-class garbage base,
+    // LDR x9,[x8,#0x38]). The kernel follows MULTIPLE hops; the gate must now
+    // contain the WHOLE chain. These vectors pin the spec matrix: (a) hop-1
+    // valid / hop-2 garbage -> bad with the correct link/field stamp; (b) fully
+    // contained chain -> ok with the exact hop count; (c) cycle beyond the
+    // allowed self-edge -> bad link=cycle; plus the production-shape pin, the
+    // self-edge tolerance, the bound, the whitelist terminus, the entry/zero/
+    // window fail-closed edges and the exact stamp formats.
+    {
+        /* Synthetic page mirror of the device reader: range-check BEFORE any
+         * offset mapping (a foreign VA must fail closed, never alias onto our
+         * bytes), then resolve va-page-base + field offset. */
+        struct ChainPage {
+            std::uint8_t bytes[0x8000];
+            ChainPage() { std::memset(bytes, 0, sizeof(bytes)); }
+            void w(std::uint64_t va, std::size_t off, std::uint64_t v) {
+                put64(bytes, static_cast<std::size_t>(va - kPage) + off, v);
+            }
+            bool rd(std::uint64_t va, std::size_t off,
+                    std::uint64_t &out) const {
+                if (va < kPage || va >= kPage + sizeof(bytes)) return false;
+                const std::size_t o =
+                        static_cast<std::size_t>(va - kPage) + off;
+                if (o + sizeof(out) > sizeof(bytes)) return false;
+                std::memcpy(&out, bytes + o, sizeof(out));
+                return true;
+            }
+        };
+        constexpr std::uint64_t kL2 = kPage + 0x2100;   /* second lock slot */
+        constexpr std::uint64_t kT1 = kPage + 0x3000;   /* owner task 1 */
+        constexpr std::uint64_t kT2 = kPage + 0x3100;   /* owner task 2 */
+        constexpr std::uint64_t kW2 = kPage + 0x3B00;   /* waiter 2 */
+        /* THE trial-74 fault value: the slab-freelist-class garbage base the
+         * kernel dereferenced at +0x38. Used verbatim as the hop-2 payload. */
+        constexpr std::uint64_t kGarbage = 0x5dd7376720ULL;
+        const std::uint64_t lo = kPage;
+        const std::uint64_t hi = kPage + 0x8000;
+
+        /* (E0) production-shape pin: every planted header stamps owner=0 ->
+         * the clean rtmutex.c:697 terminus after ONE inspected hop, and the
+         * exact ok stamp format. */
+        {
+            ChainPage cp;
+            cp.w(kLock, kLockOwner, 0);
+            const auto rd = [&cp](std::uint64_t va, std::size_t off,
+                                  std::uint64_t &out) {
+                return cp.rd(va, off, out);
+            };
+            const FullChainVerdict v = full_chain_gate(kLock, rd, lo, hi);
+            std::printf("\nfull-chain (E0 production shape): ok=%d hops=%zu\n",
+                        (int) v.ok, v.hops);
+            assert(v.ok);
+            assert(v.hops == 1);
+            char line[256];
+            full_chain_stamp_line(line, sizeof(line), "sched_setattr", v,
+                                  lo, hi);
+            assert(std::strcmp(line,
+                               "DIAGNOSIS21 entry=sched_setattr hops=1 "
+                               "verdict=ok") == 0);
+            std::printf("  %s\n", line);
+        }
+
+        /* (E1) spec case (a): hop 1 VALID (owner in-extent), hop 2 GARBAGE -
+         * the task's pi_wait-list head carries the trial-74 x8 value. Must be
+         * bad with link=2 field=pi_lock and the EXACT stamp format. */
+        {
+            ChainPage cp;
+            cp.w(kLock, kLockOwner, kT1);
+            cp.w(kT1, kTPiBlockedOn, kGarbage);
+            const auto rd = [&cp](std::uint64_t va, std::size_t off,
+                                  std::uint64_t &out) {
+                return cp.rd(va, off, out);
+            };
+            const FullChainVerdict v = full_chain_gate(kLock, rd, lo, hi);
+            std::printf("full-chain (E1 hop-2 garbage): ok=%d field=%s "
+                        "link=%zu value=%016llx\n",
+                        (int) v.ok, v.fail.field ? v.fail.field : "?",
+                        v.fail.link, (unsigned long long) v.fail.value);
+            assert(!v.ok);
+            assert(v.hops == 2);
+            assert(v.fail.field != nullptr &&
+                   std::strcmp(v.fail.field, "pi_lock") == 0);
+            assert(v.fail.link == 2);
+            assert(v.fail.value == kGarbage);
+            assert(!v.fail.cycle);
+            char line[256];
+            full_chain_stamp_line(line, sizeof(line), "sched_setattr", v,
+                                  lo, hi);
+            assert(std::strcmp(
+                    line,
+                    "DIAGNOSIS21 entry=sched_setattr hops=2 verdict=bad "
+                    "link=2 field=pi_lock value=0000005dd7376720 "
+                    "expected=[ffffff88e0630000,ffffff88e0638000)") == 0);
+            std::printf("  %s\n", line);
+        }
+
+        /* (E2) spec case (b): fully-contained two-level chain -> ok with the
+         * EXACT hop count. Inspections: owner(L1)[1] blocked(T1)[2]
+         * plus38(W1)[3] next[4] prev[5] owner(L2)=0 terminus[6]. */
+        {
+            ChainPage cp;
+            cp.w(kLock, kLockOwner, kT1);
+            cp.w(kT1, kTPiBlockedOn, kNode); /* W1 */
+            cp.w(kNode, kWLock, kL2);        /* the reached lock */
+            cp.w(kNode, kWRight, 0);
+            cp.w(kNode, kWLeft, 0);
+            cp.w(kL2, kLockOwner, 0);        /* clean terminus */
+            const auto rd = [&cp](std::uint64_t va, std::size_t off,
+                                  std::uint64_t &out) {
+                return cp.rd(va, off, out);
+            };
+            const FullChainVerdict v = full_chain_gate(kLock, rd, lo, hi);
+            std::printf("full-chain (E2 contained 2-level): ok=%d hops=%zu\n",
+                        (int) v.ok, v.hops);
+            assert(v.ok);
+            assert(v.hops == 6);
+        }
+
+        /* (E3) spec case (c): a cycle BEYOND any self-edge - the second-level
+         * waiter's +0x38 points back at the already-visited entry lock. Bad,
+         * stamped with the link=cycle token. Trace: owner(T1)[1] blocked(W1)
+         * [2] plus38(L2)[3] next[4] prev[5] | owner(T2)[6] blocked(W2)[7]
+         * plus38(L1)[8] next[9] prev[10] -> L1 revisit => cycle at hop 10. */
+        {
+            ChainPage cp;
+            cp.w(kLock, kLockOwner, kT1);
+            cp.w(kT1, kTPiBlockedOn, kNode);   /* W1 */
+            cp.w(kNode, kWLock, kL2);          /* -> L2 */
+            cp.w(kL2, kLockOwner, kT2);
+            cp.w(kT2, kTPiBlockedOn, kW2);     /* W2 */
+            cp.w(kW2, kWLock, kLock);          /* -> BACK to the entry lock */
+            const auto rd = [&cp](std::uint64_t va, std::size_t off,
+                                  std::uint64_t &out) {
+                return cp.rd(va, off, out);
+            };
+            const FullChainVerdict v = full_chain_gate(kLock, rd, lo, hi);
+            std::printf("full-chain (E3 cycle): ok=%d cycle=%d field=%s "
+                        "hops=%zu\n",
+                        (int) v.ok, (int) v.fail.cycle,
+                        v.fail.field ? v.fail.field : "?", v.hops);
+            assert(!v.ok);
+            assert(v.fail.cycle);
+            assert(v.fail.field != nullptr &&
+                   std::strcmp(v.fail.field, "plus38") == 0);
+            assert(v.fail.value == kLock);
+            assert(v.hops == 10);
+            char line[256];
+            full_chain_stamp_line(line, sizeof(line), "requeue", v, lo, hi);
+            assert(std::strstr(line, "verdict=bad") != nullptr);
+            assert(std::strstr(line, "link=cycle") != nullptr);
+            std::printf("  %s\n", line);
+        }
+
+        /* (E4) the ALLOWED self-edge: a waiter's tree link pointing INSIDE its
+         * own span (the planter's RB_CLEAR_NODE self-parent pattern) registers
+         * no visit and must NOT trip the cycle rule - the chain still comes
+         * back ok with the same hop count as (E2). */
+        {
+            ChainPage cp;
+            cp.w(kLock, kLockOwner, kT1);
+            cp.w(kT1, kTPiBlockedOn, kNode);
+            cp.w(kNode, kWLock, kL2);
+            cp.w(kNode, kWRight, kNode + 0x08); /* self-edge: inside W1's span */
+            cp.w(kNode, kWLeft, 0);
+            cp.w(kL2, kLockOwner, 0);
+            const auto rd = [&cp](std::uint64_t va, std::size_t off,
+                                  std::uint64_t &out) {
+                return cp.rd(va, off, out);
+            };
+            const FullChainVerdict v = full_chain_gate(kLock, rd, lo, hi);
+            std::printf("full-chain (E4 self-edge tolerated): ok=%d hops=%zu\n",
+                        (int) v.ok, v.hops);
+            assert(v.ok);
+            assert(v.hops == 6);
+            assert(!v.fail.cycle);
+        }
+
+        /* (E5) the BOUND: six distinct levels = 16+ visited objects; the walk
+         * fails closed at the cap instead of looping. */
+        {
+            ChainPage cp;
+            constexpr std::uint64_t kBaseL = kPage + 0x2000;
+            constexpr std::uint64_t kBaseT = kPage + 0x4000;
+            constexpr std::uint64_t kBaseW = kPage + 0x5000;
+            for (std::size_t i = 0; i < 6; i++) {
+                const std::uint64_t l = kBaseL + i * 0x100;
+                const std::uint64_t t = kBaseT + i * 0x100;
+                const std::uint64_t w = kBaseW + i * 0x60;
+                cp.w(l, kLockOwner, t);
+                cp.w(t, kTPiBlockedOn, w);
+                cp.w(w, kWLock, i + 1 < 6 ? kBaseL + (i + 1) * 0x100 : 0);
+                cp.w(w, kWRight, 0);
+                cp.w(w, kWLeft, 0);
+            }
+            const auto rd = [&cp](std::uint64_t va, std::size_t off,
+                                  std::uint64_t &out) {
+                return cp.rd(va, off, out);
+            };
+            const FullChainVerdict v = full_chain_gate(kBaseL, rd, lo, hi);
+            std::printf("full-chain (E5 bound): ok=%d field=%s hops=%zu\n",
+                        (int) v.ok, v.fail.field ? v.fail.field : "?", v.hops);
+            assert(!v.ok);
+            assert(v.fail.field != nullptr &&
+                   std::strcmp(v.fail.field, "bound") == 0);
+        }
+
+        /* (E6) the image-task whitelist: an owner inside [wl_lo, wl_hi) is an
+         * ACCEPTED TERMINUS (known-empty pi_wait list; the kernel exits at
+         * [10]-[13]); an owner outside BOTH regions fails closed. */
+        {
+            ChainPage cp;
+            constexpr std::uint64_t kImgTask = kPage + 0x88000; /* outside page */
+            cp.w(kLock, kLockOwner, kImgTask);
+            const auto rd = [&cp](std::uint64_t va, std::size_t off,
+                                  std::uint64_t &out) {
+                return cp.rd(va, off, out);
+            };
+            const FullChainVerdict okw =
+                    full_chain_gate(kLock, rd, lo, hi, kPage + 0x80000,
+                                    kPage + 0x90000);
+            std::printf("full-chain (E6 whitelist terminus): ok=%d hops=%zu\n",
+                        (int) okw.ok, okw.hops);
+            assert(okw.ok);
+            assert(okw.hops == 1);
+            /* no whitelist => the same word fails closed */
+            const FullChainVerdict nonw = full_chain_gate(kLock, rd, lo, hi);
+            assert(!nonw.ok);
+            assert(nonw.fail.field != nullptr &&
+                   std::strcmp(nonw.fail.field, "owner") == 0);
+            assert(nonw.fail.value == kImgTask);
+        }
+
+        /* (E7) entry identity fail-closed: zero / out-of-extent handoff. */
+        {
+            ChainPage cp;
+            const auto rd = [&cp](std::uint64_t va, std::size_t off,
+                                  std::uint64_t &out) {
+                return cp.rd(va, off, out);
+            };
+            const FullChainVerdict z = full_chain_gate(0, rd, lo, hi);
+            assert(!z.ok && z.hops == 0);
+            assert(z.fail.field != nullptr &&
+                   std::strcmp(z.fail.field, "entry") == 0);
+            const FullChainVerdict o =
+                    full_chain_gate(kPage - 8, rd, lo, hi);
+            assert(!o.ok && o.fail.value == kPage - 8);
+            assert(o.fail.field != nullptr &&
+                   std::strcmp(o.fail.field, "entry") == 0);
+        }
+
+        /* (E8) plus38 zero at depth: fail closed (the pass8 contract kept at
+         * EVERY depth - a planted node always stamps its lock VA). */
+        {
+            ChainPage cp;
+            cp.w(kLock, kLockOwner, kT1);
+            cp.w(kT1, kTPiBlockedOn, kNode);
+            cp.w(kNode, kWLock, 0); /* recycled/unplanted */
+            const auto rd = [&cp](std::uint64_t va, std::size_t off,
+                                  std::uint64_t &out) {
+                return cp.rd(va, off, out);
+            };
+            const FullChainVerdict v = full_chain_gate(kLock, rd, lo, hi);
+            assert(!v.ok);
+            assert(v.fail.field != nullptr &&
+                   std::strcmp(v.fail.field, "plus38") == 0);
+            assert(v.fail.value == 0);
+            assert(v.hops == 3);
+        }
+
+        /* (E9) window-unrepresentable: the owner task sits near the page top
+         * so its +0xA18 word falls outside the chunk - the reader returns
+         * false and the walker fails closed AT THAT FIELD. */
+        {
+            ChainPage cp;
+            constexpr std::uint64_t kTopTask = kPage + 0x7800;
+            cp.w(kLock, kLockOwner, kTopTask);
+            const auto rd = [&cp](std::uint64_t va, std::size_t off,
+                                  std::uint64_t &out) {
+                return cp.rd(va, off, out);
+            };
+            const FullChainVerdict v = full_chain_gate(kLock, rd, lo, hi);
+            std::printf("full-chain (E9 window): ok=%d field=%s value=%016llx\n",
+                        (int) v.ok, v.fail.field ? v.fail.field : "?",
+                        (unsigned long long) v.fail.value);
+            assert(!v.ok);
+            assert(v.fail.field != nullptr &&
+                   std::strcmp(v.fail.field, "pi_lock") == 0);
+            assert(v.fail.value == kTopTask + kTPiBlockedOn);
+        }
+    }
+
     std::printf("\nALL WALK-REPLAY CHECKS PASSED\n");
     return 0;
 }
