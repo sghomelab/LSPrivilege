@@ -58,6 +58,12 @@ namespace ghostlock::walkreplay {
     inline constexpr std::size_t kTDlDeadline = 0xA8;
     inline constexpr std::size_t kTPiLock = 0x9EC;
     inline constexpr std::size_t kTPiBlockedOn = 0xA18;
+    /* pass10 (DIAGNOSIS22): pi_waiters.rb_root.rb_node head offset - mirrors
+     * runtime_struct_offsets.h fake_task_pi_waiters_off() (fallback 0xA00;
+     * sched.h:1029 rb_root_cached = {rb_root{rb_node}, rb_leftmost}, so the
+     * rb_node head sits exactly at the pi_waiters offset). Not consumed by
+     * full_chain_gate (page-side walker); the task-side seam takes it as data. */
+    inline constexpr std::size_t kTPiWaiters = 0xA00;
 
     enum class Klass : std::uint8_t { Bytes, Image, Unknown, User, RealTask };
     enum class Prov : std::uint8_t {
@@ -757,15 +763,199 @@ namespace ghostlock::walkreplay {
         }
     }
 
+    /* ---- pass10 (DIAGNOSIS22): the task-side containment seam --------------
+     * Trial 76: the page side was PERFECT - DIAGNOSIS21 hops=1 verdict=ok at
+     * both entries (planted owner=0 clean terminus), RTMXHDR owner=0, every
+     * page pointer inside the owned extent, DIAGNOSIS20 verdict=ok - yet the
+     * sched_setattr-driven walk still died inside the syscall (zero SYSPOST
+     * lines in the whole log). The faulting word CANNOT have come from the
+     * sprayed page: rt_mutex_adjust_pi (rtmutex.c:1130-1151) locks
+     * task->pi_lock, reads task->pi_blocked_on and - when the waiter is not
+     * the task's own stack waiter - dereferences waiter->lock (+0x38),
+     * EXACTLY the trial-74 fault shape (LDR x9,[x8,#0x38] with a
+     * slab-freelist-class garbage x8 = the pi_blocked_on VALUE). The requeue
+     * branch additionally walks the WAKETASK victim's pi_waiters rbtree
+     * (v510236_rtmutex_common.h:67/:73; task=ffffff802a79be80-class =
+     * slide_init_task(), per the WAKETASK stamp). Those words live in
+     * KERNEL-TASK memory the page-window reader cannot represent - trial 76
+     * proved the page-only model incomplete.
+     *
+     * This layer models the task-side subject words as a SEPARATE containment
+     * subject set over the SAME owned extent, with the SAME fail-closed
+     * epistemology as the page gates (containment over bookkeeping/stamp
+     * contract; no kernel-read primitive exists in this tree - see
+     * pregate.hpp:30-40, DIAGNOSIS18 §3). SUBJECT RULES (first failure wins,
+     * spec-pinned order):
+     *   1. victim pi_lock      readability only (raw_spinlock_t word, not a
+     *                          modeled pointer): unreadable => bad/unreadable
+     *   2. victim pi_blocked_on  0 => clean terminus (rtmutex.c:1140 early
+     *                          exit) | in-extent => planted waiter | else BAD
+     *                          (live kernel-heap waiter = the trial-74/76
+     *                          fault-carrier class)
+     *   3. victim pi_wait       pi_waiters.rb_root.rb_node head: 0 => empty
+     *                          tree (RB_EMPTY_ROOT, no tree ops) | in-extent
+     *                          => planted node | else BAD
+     *   4. churn pi_blocked_on  same rule as 2 (rt_mutex_adjust_pi on the
+     *                          sched_setattr caller dereferences exactly this
+     *                          word before the chain walk - trial-74 trace)
+     * A subject whose IDENTITY is unavailable (identity==0) is SKIPPED -
+     * nothing to verify, nothing to veto on (the churn task_struct VA has no
+     * pre-fire userspace source; see DIAGNOSIS22 §3). Any read failure under
+     * a WIRED reader fails closed: field=<token>, value=unreadable.
+     *
+     * Field offsets: passed in as data (TaskSideOffsets), filled on-device
+     * from the profile-driven getters in kernel/runtime_struct_offsets.h
+     * (:119-137 - pi_lock@0x9EC, pi_waiters@0xA00, pi_blocked_on@0xA18,
+     * profile-authoritative, fallbacks matching the pinned android12-5.10
+     * layout). Layout citation: include/linux/sched.h:1022-1033 orders
+     * pi_lock(raw_spinlock_t)/pi_waiters(rb_root_cached)/pi_top_task/
+     * pi_blocked_on; rb_root_cached = {rb_root{rb_node}, rb_leftmost}, so
+     * the rb_root HEAD sits exactly at the pi_waiters offset (the leftmost
+     * word +0x08 is NOT part of this gate - the spec pins the rb_node head
+     * only). Spacing cross-check: 0x9EC(pi_lock,4B) .. 0xA00(pi_waiters) ..
+     * 0xA08(leftmost) .. 0xA10(pi_top_task) .. 0xA18(pi_blocked_on) -
+     * contiguous, no gap anomalies.
+     *
+     * DORMANCY (mirrors pregate.hpp's established pattern, :30-49/:162-213):
+     * kTaskSideReaderAvailable stays false until a real kernel-content reader
+     * lands; evaluate_task_side() then returns TaskSideVerdict{verified=
+     * false}, the stamp prints task=unverified and NOTHING vetoes - the
+     * strict-fail-closed-against-a-nonexistent-reader stall class (trials
+     * 70/71/72; pregate's own warning) is deliberately not reproduced. Flip
+     * the flag TOGETHER with defining read_task_word(); everything else
+     * (rules, vocabulary, stamp grammar, veto wiring, host vectors) is
+     * already in place and host-tested against an injected reader. */
+    inline constexpr bool kTaskSideReaderAvailable = false;
+
+    /* struct task_struct pi-field offsets for the task-side gate (plain data;
+     * the device glue fills it from the profile getters, host tests from the
+     * pinned literals above). */
+    struct TaskSideOffsets {
+        std::uint64_t pi_lock_off = 0;       /* readability-only subject */
+        std::uint64_t pi_wait_off = 0;       /* pi_waiters.rb_root.rb_node */
+        std::uint64_t pi_blocked_on_off = 0; /* rt_mutex_waiter * */
+    };
+
+    /* One task-side finding: the first failing word. field tokens (spec-pinned
+     * vocabulary): wake_pi_lock / wake_pi_blocked_on / wake_pi_wait /
+     * churn_pi_blocked_on. unreadable=true => value carries no pointer (the
+     * read itself failed); the stamp then prints value=unreadable. */
+    struct TaskSideFinding {
+        const char *field = nullptr;
+        std::uint64_t value = 0;
+        bool unreadable = false;
+    };
+
+    /* verdict: verified=false => no reader wired (dormant): the glue logs
+     * task=unverified and MUST NOT veto (pregate Decision semantics).
+     * verified=true => ok/fail is authoritative and feeds the fire veto. */
+    struct TaskSideVerdict {
+        bool verified = false;
+        bool ok = true;
+        TaskSideFinding fail{};
+    };
+
+    /* READER CONTRACT (when implemented): copy the 8-byte word at
+     * task_va+off from LIVE kernel memory into out; return false on any read
+     * failure (the rule then records value=unreadable and fails closed).
+     * Declaration-only while kTaskSideReaderAvailable==false: the dormant
+     * instantiation never emits a reference (template trick below, same as
+     * pregate.hpp:191-213). Pin the offsets against kernel symbols
+     * (pahole/DWARF of the exact release) before flipping - the profile
+     * getters are the on-device authority meanwhile. */
+    bool read_task_word(std::uintptr_t task_va, std::size_t off,
+                        std::uint64_t &out) noexcept;
+
+    /* Pure rule engine over an injected reader rd(task_va, field_off, out).
+     * Allocation-free, syscall-free apart from the reader itself. Returns
+     * verified=true; the DORMANCY decision lives in evaluate_task_side(). */
+    template <typename Rd>
+    inline TaskSideVerdict task_side_gate(std::uintptr_t victim_task,
+                                          std::uintptr_t churn_task, Rd rd,
+                                          std::uint64_t owned_lo,
+                                          std::uint64_t owned_hi,
+                                          TaskSideOffsets offs) noexcept {
+        TaskSideVerdict v;
+        v.verified = true;
+        const auto contained = [](std::uint64_t val, std::uint64_t lo,
+                                  std::uint64_t hi) {
+            return val >= lo && val < hi;
+        };
+        const auto check = [&](const char *field, std::uintptr_t task,
+                               std::uint64_t off) {
+            if (task == 0) return true; /* identity absent: subject skipped */
+            std::uint64_t val = 0;
+            if (!rd(task, static_cast<std::size_t>(off), val)) {
+                v.ok = false;
+                v.fail = TaskSideFinding{field, 0, true};
+                return false;
+            }
+            /* 0 = clean terminus (kernel fast-exit / empty tree); nonzero
+             * in-extent = our plant; anything else = live kernel state. */
+            if (val != 0 && !contained(val, owned_lo, owned_hi)) {
+                v.ok = false;
+                v.fail = TaskSideFinding{field, val, false};
+                return false;
+            }
+            return true;
+        };
+        /* spec-pinned order; the pi_lock subject is readability-only (its
+         * word is a spinlock state, not a modeled pointer). A subject whose
+         * identity is 0 is skipped inside check() (no source => nothing to
+         * verify, nothing to veto on). */
+        if (!check("wake_pi_lock", victim_task, offs.pi_lock_off)) return v;
+        if (!check("wake_pi_blocked_on", victim_task,
+                   offs.pi_blocked_on_off))
+            return v;
+        if (!check("wake_pi_wait", victim_task, offs.pi_wait_off)) return v;
+        if (!check("churn_pi_blocked_on", churn_task,
+                   offs.pi_blocked_on_off))
+            return v;
+        return v;
+    }
+
+    namespace detail {
+        /* Template so the dormant instantiation never emits a reference to
+         * read_task_word (pregate.hpp:191-213 pattern, verbatim rationale). */
+        template <bool Reader>
+        [[nodiscard]] inline TaskSideVerdict evaluate_task_side_impl(
+                std::uintptr_t victim_task, std::uintptr_t churn_task,
+                std::uint64_t owned_lo, std::uint64_t owned_hi,
+                TaskSideOffsets offs) noexcept {
+            if constexpr (Reader) {
+                return task_side_gate(victim_task, churn_task, &read_task_word,
+                                      owned_lo, owned_hi, offs);
+            } else {
+                return TaskSideVerdict{}; /* verified=false: dormant */
+            }
+        }
+    } // namespace detail
+
+    /* Device-facing entry: honors kTaskSideReaderAvailable. Dormant =>
+     * verified=false (stamp task=unverified, never vetoes). */
+    [[nodiscard]] inline TaskSideVerdict evaluate_task_side(
+            std::uintptr_t victim_task, std::uintptr_t churn_task,
+            std::uint64_t owned_lo, std::uint64_t owned_hi,
+            TaskSideOffsets offs) noexcept {
+        return detail::evaluate_task_side_impl<kTaskSideReaderAvailable>(
+                victim_task, churn_task, owned_lo, owned_hi, offs);
+    }
+
     /* The DIAGNOSIS21 stamp line (allocation-free snprintf; the SAME formatter
      * feeds both fire sites and the host vectors):
      *   ok:  DIAGNOSIS21 entry=<name> hops=<n> verdict=ok
      *   bad: DIAGNOSIS21 entry=<name> hops=<n> verdict=bad link=<n>|cycle
      *        field=<token> value=<ptr> expected=[<lo>,<hi>)
-     * Cycle findings print the link=cycle token in place of the hop number. */
+     * Cycle findings print the link=cycle token in place of the hop number.
+     * pass10 (DIAGNOSIS22): tsv!=nullptr appends the task-side token
+     * (spec grammar, additive - the page-side fields stay verbatim):
+     *   task=unverified            dormant reader (verified=false)
+     *   task=ok                    all task-side words satisfied
+     *   task=bad field=<tok> value=<ptr>|unreadable   first failing word */
     inline std::size_t full_chain_stamp_line(char *buf, std::size_t cap,
             const char *entry_name, const FullChainVerdict &v,
-            std::uint64_t owned_lo, std::uint64_t owned_hi) noexcept {
+            std::uint64_t owned_lo, std::uint64_t owned_hi,
+            const TaskSideVerdict *tsv = nullptr) noexcept {
         int n;
         if (v.ok) {
             n = snprintf(buf, cap, "DIAGNOSIS21 entry=%s hops=%zu verdict=ok",
@@ -784,6 +974,28 @@ namespace ghostlock::walkreplay {
                          (unsigned long long) v.fail.value,
                          (unsigned long long) owned_lo,
                          (unsigned long long) owned_hi);
+        }
+        if (n > 0 && tsv != nullptr &&
+            static_cast<std::size_t>(n) < cap) {
+            int m;
+            if (!tsv->verified) {
+                m = snprintf(buf + n, cap - static_cast<std::size_t>(n),
+                             " task=unverified");
+            } else if (tsv->ok) {
+                m = snprintf(buf + n, cap - static_cast<std::size_t>(n),
+                             " task=ok");
+            } else {
+                char valtok[24];
+                if (tsv->fail.unreadable)
+                    std::snprintf(valtok, sizeof(valtok), "unreadable");
+                else
+                    std::snprintf(valtok, sizeof(valtok), "%016llx",
+                                  (unsigned long long) tsv->fail.value);
+                m = snprintf(buf + n, cap - static_cast<std::size_t>(n),
+                             " task=bad field=%s value=%s",
+                             tsv->fail.field ? tsv->fail.field : "?", valtok);
+            }
+            n = (m > 0) ? n + m : n;
         }
         return n > 0 ? static_cast<std::size_t>(n) : 0;
     }

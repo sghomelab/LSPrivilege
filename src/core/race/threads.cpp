@@ -408,6 +408,21 @@ namespace ghostlock::race {
                                 d20_r.ok ? "ok" : "unreadable");
                         pr_info("%s\n", d20line);
                     }
+                    /* pass10 (DIAGNOSIS22): the task-side containment verdict -
+                     * evaluated EAGERLY together with the DIAGNOSIS21 stamp
+                     * below (same fsynced moment, before the critical section)
+                     * and joined to the fire condition further down. Trial 76:
+                     * the page side was perfect (hops=1 verdict=ok) yet the
+                     * walk died inside the syscall - the faulting word came
+                     * from a kernel-task pi field (rt_mutex_adjust_pi's
+                     * pi_blocked_on -> waiter->lock deref), which the
+                     * page-window reader cannot represent. Dormant while
+                     * kTaskSideReaderAvailable==false (verified=false =>
+                     * task=unverified stamp token, never vetoes - the
+                     * no-reader stall class is deliberately not reproduced;
+                     * see walk_replay.hpp's pass-10 layer + DIAGNOSIS22 §3). */
+                    bool task_gate_ok = true;
+                    const char *task_gate_field = nullptr;
                     /* pass9 (DIAGNOSIS21): the eager FULL-CHAIN containment
                      * stamp - trial 75 proved the single-hop +0x38 contract
                      * insufficient (both DIAGNOSIS20 lines verdict=ok, the
@@ -472,10 +487,37 @@ namespace ghostlock::race {
                                     d21_lock, d21_rd, d21_v.owned_lo,
                                     d21_v.owned_hi);
                         }
+                        /* pass10 (DIAGNOSIS22): task-side subjects - the
+                         * WAKETASK victim identity is slide_init_task() (the
+                         * same value the WAKETASK stamp records and the plant
+                         * spec carries as task_va); the churn task's
+                         * task_struct VA has no pre-fire userspace source, so
+                         * its subject is skipped (identity 0). Offsets come
+                         * from the profile-driven getters (runtime authority;
+                         * fallbacks = the pinned android12-5.10 layout cited
+                         * in walk_replay.hpp). */
+                        const walkreplay::TaskSideVerdict d21_ts =
+                                walkreplay::evaluate_task_side(
+                                        static_cast<std::uintptr_t>(
+                                                ghostlock::profile::
+                                                        slide_init_task()),
+                                        0, d21_v.owned_lo, d21_v.owned_hi,
+                                        walkreplay::TaskSideOffsets{
+                                                ghostlock::profile::
+                                                        fake_task_pi_lock_off(),
+                                                ghostlock::profile::
+                                                        fake_task_pi_waiters_off(),
+                                                ghostlock::profile::
+                                                        fake_task_pi_blocked_on_off()});
+                        if (d21_ts.verified && !d21_ts.ok) {
+                            task_gate_ok = false;
+                            task_gate_field = d21_ts.fail.field;
+                        }
                         char d21line[256];
                         walkreplay::full_chain_stamp_line(
                                 d21line, sizeof(d21line), "sched_setattr",
-                                d21_v, d21_v.owned_lo, d21_v.owned_hi);
+                                d21_v, d21_v.owned_lo, d21_v.owned_hi,
+                                &d21_ts);
                         pr_info("%s\n", d21line);
                     }
                     if (!verdict.ok) {
@@ -763,7 +805,8 @@ namespace ghostlock::race {
                     long long t_after = 0;
                     char trig_line[256];
                     trig_line[0] = 0;
-                    if (plant_chk.ok && walk_safe && chain_safe) {
+                    if (plant_chk.ok && walk_safe && chain_safe &&
+                        task_gate_ok) {
                         /* stamp (buffered) -> arm: the freshest snapshot */
                         (void) snprintf(
                                 trig_line, sizeof(trig_line),
@@ -849,6 +892,28 @@ namespace ghostlock::race {
                                    "requeue_errno=%d\n",
                                    arm_id, seq,
                                    chain_abort_field ? chain_abort_field : "?",
+                                   race->requeue_errno.load());
+                        race->consumer_go.store(0);
+                        race->consumer_inflight.store(0);
+                        break;
+                    }
+                    if (!task_gate_ok) {
+                        /* pass10 (DIAGNOSIS22): the page-side gates are all
+                         * SAFE, but a TASK-SIDE pi word failed containment
+                         * (once kTaskSideReaderAvailable flips: a live
+                         * kernel-heap waiter/class garbage in the victim's or
+                         * the churn task's pi_blocked_on/pi_waiters - the
+                         * trial-74/76 fault-carrier class). No syscall was
+                         * issued: abort BEFORE the fire; the deposit stays
+                         * unconsumed for the backend retry's fresh re-spray. */
+                        pr_info("%s\n", pageline);
+                        pr_info("%s\n", walkline);
+                        pr_info("%s\n", chainline);
+                        pr_warning("TRIGGER-GUARD ABORT arm_id=%d attempt=%d "
+                                   "reason=task-gate:%s "
+                                   "requeue_errno=%d\n",
+                                   arm_id, seq,
+                                   task_gate_field ? task_gate_field : "?",
                                    race->requeue_errno.load());
                         race->consumer_go.store(0);
                         race->consumer_inflight.store(0);
@@ -1126,6 +1191,12 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
          * Retryable and the backend retry re-sprays a fresh page. */
         bool chain_safe = true;
         const char *chain_field = nullptr;
+        /* pass10 (DIAGNOSIS22): task-side containment verdict for the REQUEUE
+         * entry - same seam as the consumer site (walk_replay.hpp pass-10
+         * layer); evaluated here (outside any critical region) and joined to
+         * the arm veto below. Dormant while kTaskSideReaderAvailable==false. */
+        bool task_ok = true;
+        const char *task_field = nullptr;
         char chainline[256];
         chainline[0] = 0;
         {
@@ -1161,19 +1232,36 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
             }
             chain_safe = cv.ok;
             if (!cv.ok) chain_field = cv.fail.field;
+            /* pass10 (DIAGNOSIS22): the WAKETASK victim subject set over the
+             * gated extent; churn identity absent (no pre-fire source =>
+             * skipped). Profile-driven offsets, same authorities as the
+             * consumer site. */
+            const walkreplay::TaskSideVerdict c_ts =
+                    walkreplay::evaluate_task_side(
+                            static_cast<std::uintptr_t>(
+                                    ghostlock::profile::slide_init_task()),
+                            0, cv.owned_lo, cv.owned_hi,
+                            walkreplay::TaskSideOffsets{
+                                    ghostlock::profile::fake_task_pi_lock_off(),
+                                    ghostlock::profile::fake_task_pi_waiters_off(),
+                                    ghostlock::profile::fake_task_pi_blocked_on_off()});
+            if (c_ts.verified && !c_ts.ok) {
+                task_ok = false;
+                task_field = c_ts.fail.field;
+            }
             walkreplay::full_chain_stamp_line(chainline, sizeof(chainline),
                                               "requeue", cv, cv.owned_lo,
-                                              cv.owned_hi);
+                                              cv.owned_hi, &c_ts);
             pr_info("%s\n", chainline);
         }
-        if (!gate_safe || !chain_safe) {
+        if (!gate_safe || !chain_safe || !task_ok) {
             if (!gate_safe) {
                 pr_warning("TRIGGER-GUARD ABORT arm_id=%d "
                            "reason=walk-replay-unsafe:%s src=predeposit "
                            "requeue_skipped=1\n",
                            arm_id.load(), gate_field ? gate_field : "?");
                 support::trial_stage("predeposit_walkgate_veto");
-            } else {
+            } else if (!chain_safe) {
                 /* pass9 (DIAGNOSIS21): the single-hop gate proceeded but the
                  * full-chain containment walk found a garbage link value -
                  * veto the requeue too (fail closed). */
@@ -1182,6 +1270,15 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
                            "requeue_skipped=1\n",
                            arm_id.load(), chain_field ? chain_field : "?");
                 support::trial_stage("predeposit_chaingate_veto");
+            } else {
+                /* pass10 (DIAGNOSIS22): the page-side gates proceeded but a
+                 * task-side pi word failed containment (once the reader lands)
+                 * - veto the requeue too (fail closed). */
+                pr_warning("TRIGGER-GUARD ABORT arm_id=%d "
+                           "reason=task-gate:%s src=predeposit "
+                           "requeue_skipped=1\n",
+                           arm_id.load(), task_field ? task_field : "?");
+                support::trial_stage("predeposit_taskgate_veto");
             }
             /* Retryable, NOT DirtyFailure: run_main_route_threads only
              * fail-stops on DIRTY_FAILURE; Retryable flows into request_stop +

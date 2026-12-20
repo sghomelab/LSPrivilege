@@ -1089,6 +1089,238 @@ int main() {
         }
     }
 
+    // ---- pass10 (DIAGNOSIS22): task-side containment vectors ----------------
+    // Trial 76: page side perfect (hops=1 verdict=ok), walk still died inside
+    // the syscall - the fault-carrier word came from a KERNEL-TASK pi field
+    // (rt_mutex_adjust_pi: pi_lock -> pi_blocked_on -> waiter->lock +0x38;
+    // requeue branch: victim pi_waiters tree). These vectors pin the spec
+    // matrix against an injected reader over a synthetic task image:
+    // (a) victim pi_blocked_on garbage -> bad wake_pi_blocked_on;
+    // (b) victim pi_wait non-planted  -> bad wake_pi_wait;
+    // (c) churn pi_blocked_on garbage -> bad churn_pi_blocked_on;
+    // (d) all clean/planted           -> ok, fire allowed;
+    // (e) unreadable                  -> bad value=unreadable;
+    // plus the dormancy pin, the first-failure order, the identity-skip rule
+    // and the exact appended stamp grammar.
+    {
+        /* Synthetic task_struct window: the device reader shape (range-check
+         * the TASK VA, then resolve task-relative field offsets; anything
+         * outside fails closed = unreadable). Victim identity = kInitTask
+         * (the trial-76 WAKETASK task=ffffff802a79be80 class value); the
+         * churn task sits elsewhere in the same window. */
+        constexpr std::uintptr_t kWinLo = 0xffffff802a79b000ULL;
+        constexpr std::size_t kWinBytes = 0x2000;
+        constexpr std::uintptr_t kTv = kInitTask;      /* ...be80: off 0xe80 */
+        constexpr std::uintptr_t kTc = kWinLo + 0x1500; /* churn task */
+        constexpr std::uint64_t kGarbage2 = 0x5dd7376720ULL; /* trial-74 x8 */
+        constexpr std::uint64_t kHeapWaiter = 0xffffff8011223340ULL; /* live kernel-heap waiter class */
+        struct TaskWin {
+            std::uint8_t bytes[kWinBytes];
+            TaskWin() { std::memset(bytes, 0, sizeof(bytes)); }
+            void w(std::uintptr_t va, std::size_t off, std::uint64_t v) {
+                put64(bytes, static_cast<std::size_t>(va - kWinLo) + off, v);
+            }
+        } win;
+        const auto trd = [&win](std::uintptr_t va, std::size_t off,
+                                std::uint64_t &out) {
+            if (va < kWinLo || va >= kWinLo + kWinBytes) return false;
+            const std::size_t o = static_cast<std::size_t>(va - kWinLo) + off;
+            if (o + sizeof(out) > kWinBytes) return false;
+            std::memcpy(&out, win.bytes + o, sizeof(out));
+            return true;
+        };
+        const TaskSideOffsets offs{kTPiLock, kTPiWaiters, kTPiBlockedOn};
+        const std::uint64_t lo = kPage;                 /* owned extent = the */
+        const std::uint64_t hi = kPage + 0x8000;        /* spray page span   */
+
+        /* (T0) dormancy pin: the device-facing wrapper is DORMANT until a
+         * real kernel-read primitive lands (kTaskSideReaderAvailable==false,
+         * pregate.hpp pattern): verified=false => stamp token task=unverified
+         * and the veto predicate (verified && !ok) NEVER fires - the
+         * no-reader stall class is deliberately not reproduced. Flipping the
+         * flag requires defining read_task_word(); this assert makes the
+         * seam's state explicit in the suite. */
+        {
+            assert(!kTaskSideReaderAvailable);
+            const TaskSideVerdict dv =
+                    evaluate_task_side(kTv, kTc, lo, hi, offs);
+            assert(!dv.verified && dv.ok);
+            assert(!(dv.verified && !dv.ok)); /* veto predicate: never */
+            FullChainVerdict pv{};
+            pv.ok = true;
+            pv.hops = 1;
+            char line[256];
+            full_chain_stamp_line(line, sizeof(line), "sched_setattr", pv,
+                                  lo, hi, &dv);
+            assert(std::strcmp(
+                    line,
+                    "DIAGNOSIS21 entry=sched_setattr hops=1 verdict=ok "
+                    "task=unverified") == 0);
+            std::printf("task-side (T0 dormant): %s\n", line);
+        }
+
+        /* (T1) spec case (a): victim pi_blocked_on carries the trial-74
+         * garbage base -> bad wake_pi_blocked_on with the exact value. */
+        {
+            std::memset(win.bytes, 0, sizeof(win.bytes));
+            win.w(kTv, kTPiBlockedOn, kGarbage2);
+            const TaskSideVerdict v = task_side_gate(kTv, 0, trd, lo, hi, offs);
+            std::printf("task-side (T1 wake_pi_blocked_on): ok=%d field=%s "
+                        "value=%016llx\n",
+                        (int) v.ok, v.fail.field ? v.fail.field : "?",
+                        (unsigned long long) v.fail.value);
+            assert(v.verified && !v.ok);
+            assert(v.fail.field != nullptr &&
+                   std::strcmp(v.fail.field, "wake_pi_blocked_on") == 0);
+            assert(v.fail.value == kGarbage2 && !v.fail.unreadable);
+            char line[256];
+            FullChainVerdict pv{};
+            pv.ok = true;
+            pv.hops = 1;
+            full_chain_stamp_line(line, sizeof(line), "sched_setattr", pv,
+                                  lo, hi, &v);
+            assert(std::strcmp(
+                    line,
+                    "DIAGNOSIS21 entry=sched_setattr hops=1 verdict=ok "
+                    "task=bad field=wake_pi_blocked_on "
+                    "value=0000005dd7376720") == 0);
+            std::printf("  %s\n", line);
+        }
+
+        /* (T2) spec case (b): victim pi_waiters.rb_root.rb_node holds a
+         * live-kernel-heap node (nonzero, non-planted) -> bad wake_pi_wait. */
+        {
+            std::memset(win.bytes, 0, sizeof(win.bytes));
+            win.w(kTv, kTPiWaiters, kHeapWaiter); /* pi_blocked_on stays 0 */
+            const TaskSideVerdict v = task_side_gate(kTv, 0, trd, lo, hi, offs);
+            std::printf("task-side (T2 wake_pi_wait): ok=%d field=%s\n",
+                        (int) v.ok, v.fail.field ? v.fail.field : "?");
+            assert(v.verified && !v.ok);
+            assert(v.fail.field != nullptr &&
+                   std::strcmp(v.fail.field, "wake_pi_wait") == 0);
+            assert(v.fail.value == kHeapWaiter);
+        }
+
+        /* (T3) spec case (c): churn task pi_blocked_on garbage -> bad
+         * churn_pi_blocked_on (victim clean). */
+        {
+            std::memset(win.bytes, 0, sizeof(win.bytes));
+            win.w(kTc, kTPiBlockedOn, kGarbage2);
+            const TaskSideVerdict v = task_side_gate(kTv, kTc, trd, lo, hi, offs);
+            std::printf("task-side (T3 churn_pi_blocked_on): ok=%d field=%s\n",
+                        (int) v.ok, v.fail.field ? v.fail.field : "?");
+            assert(v.verified && !v.ok);
+            assert(v.fail.field != nullptr &&
+                   std::strcmp(v.fail.field, "churn_pi_blocked_on") == 0);
+            assert(v.fail.value == kGarbage2);
+        }
+
+        /* (T4) spec case (d): all clean -> ok, fire allowed. Two flavors:
+         * every word zero (kernel fast-exit shapes) AND planted-in-extent
+         * words (our own waiter/node values - controlled continuations). */
+        {
+            std::memset(win.bytes, 0, sizeof(win.bytes));
+            const TaskSideVerdict z = task_side_gate(kTv, kTc, trd, lo, hi, offs);
+            assert(z.verified && z.ok);
+            assert(!(z.verified && !z.ok)); /* fire allowed */
+            win.w(kTv, kTPiBlockedOn, kNode);  /* planted waiter, in extent */
+            win.w(kTv, kTPiWaiters, kLock);    /* planted node head, in extent */
+            win.w(kTc, kTPiBlockedOn, kIn0);   /* in-extent (page+0x100) */
+            const TaskSideVerdict p = task_side_gate(kTv, kTc, trd, lo, hi, offs);
+            std::printf("task-side (T4 clean/planted): ok=%d\n", (int) p.ok);
+            assert(p.verified && p.ok);
+            assert(!(p.verified && !p.ok)); /* fire allowed */
+        }
+
+        /* (T5) spec case (e): unreadable word -> fail closed with the
+         * literal value=unreadable token. Two shapes: the task VA itself
+         * outside the window, and a task at the window top whose +0xA18 word
+         * falls past the chunk end (reader returns false AT that field). */
+        {
+            std::memset(win.bytes, 0, sizeof(win.bytes));
+            const TaskSideVerdict o =
+                    task_side_gate(kWinLo - 0x10, 0, trd, lo, hi, offs);
+            assert(o.verified && !o.ok);
+            assert(o.fail.field != nullptr &&
+                   std::strcmp(o.fail.field, "wake_pi_lock") == 0);
+            assert(o.fail.unreadable);
+            char line[256];
+            FullChainVerdict pv{};
+            pv.ok = true;
+            pv.hops = 1;
+            full_chain_stamp_line(line, sizeof(line), "requeue", pv, lo, hi,
+                                  &o);
+            assert(std::strstr(line,
+                               "task=bad field=wake_pi_lock "
+                               "value=unreadable") != nullptr);
+            std::printf("task-side (T5 unreadable): %s\n", line);
+            /* window-top task: pi_lock readable, pi_blocked_on past the end */
+            constexpr std::uintptr_t kTop = kWinLo + kWinBytes - 0x40;
+            const TaskSideVerdict t =
+                    task_side_gate(kTop, 0, trd, lo, hi, offs);
+            assert(t.verified && !t.ok);
+            assert(t.fail.field != nullptr &&
+                   std::strcmp(t.fail.field, "wake_pi_lock") == 0);
+            assert(t.fail.unreadable); /* +0x9EC already past kWinBytes-0x40 */
+        }
+
+        /* (T6) first-failure order pin (spec-pinned): victim subjects BEFORE
+         * churn; within the victim, pi_lock readability precedes the
+         * containment rules. Both-bad staging reports the FIRST field only. */
+        {
+            std::memset(win.bytes, 0, sizeof(win.bytes));
+            win.w(kTv, kTPiBlockedOn, kGarbage2);
+            win.w(kTc, kTPiBlockedOn, kHeapWaiter);
+            const TaskSideVerdict v = task_side_gate(kTv, kTc, trd, lo, hi, offs);
+            assert(v.verified && !v.ok);
+            assert(v.fail.field != nullptr &&
+                   std::strcmp(v.fail.field, "wake_pi_blocked_on") == 0);
+        }
+
+        /* (T7) identity-absent skip: no victim/churn identity => nothing to
+         * verify => verified ok (never vetoes). The churn subject has no
+         * pre-fire userspace identity source today; this pins the skip rule
+         * the device glue relies on. */
+        {
+            std::memset(win.bytes, 0, sizeof(win.bytes));
+            const TaskSideVerdict v = task_side_gate(0, 0, trd, lo, hi, offs);
+            assert(v.verified && v.ok);
+        }
+
+        /* (T8) stamp grammar: the task token APPENDS to the page-side line
+         * verbatim (spec req #3) - both verdict forms, page-bad keeps its
+         * expected=[lo,hi) tail before the token. */
+        {
+            FullChainVerdict pb{}; /* page BAD: hop-2 garbage, E1 shape */
+            pb.ok = false;
+            pb.hops = 2;
+            pb.fail.field = "pi_lock";
+            pb.fail.link = 2;
+            pb.fail.value = kGarbage2;
+            TaskSideVerdict tok{}; /* task OK */
+            tok.verified = true;
+            tok.ok = true;
+            char line[256];
+            full_chain_stamp_line(line, sizeof(line), "sched_setattr", pb,
+                                  lo, hi, &tok);
+            assert(std::strcmp(
+                    line,
+                    "DIAGNOSIS21 entry=sched_setattr hops=2 verdict=bad "
+                    "link=2 field=pi_lock value=0000005dd7376720 "
+                    "expected=[ffffff88e0630000,ffffff88e0638000) task=ok") ==
+                   0);
+            std::printf("task-side (T8 append grammar): %s\n", line);
+            /* legacy form unchanged when no task verdict is passed */
+            FullChainVerdict pok{};
+            pok.ok = true;
+            pok.hops = 1;
+            full_chain_stamp_line(line, sizeof(line), "requeue", pok, lo, hi);
+            assert(std::strcmp(line,
+                               "DIAGNOSIS21 entry=requeue hops=1 verdict=ok") ==
+                   0);
+        }
+    }
+
     std::printf("\nALL WALK-REPLAY CHECKS PASSED\n");
     return 0;
 }
