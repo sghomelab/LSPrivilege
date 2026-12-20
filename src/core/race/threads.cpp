@@ -1354,7 +1354,8 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
                  * branch, so a DOWNGRADED (proceeding) baseline arm still hit
                  * the ABORT below - the downgrade was dead at the glue level
                  * (trials 70/71 never exercised it: both vetoed earlier). */
-                gate_safe = !gate_veto;
+                /* pass12b: advisory - stamp only, never veto (see kWalkGateAdvisory). */
+                gate_safe = walkreplay::kWalkGateAdvisory ? true : !gate_veto;
                 if (gate_veto) {
                     gate_field = walkreplay::predeposit_prio_baseline(
                                         gin.node_prio)

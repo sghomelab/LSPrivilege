@@ -827,6 +827,13 @@ namespace ghostlock::walkreplay {
      * already in place and host-tested against an injected reader. */
     inline constexpr bool kTaskSideReaderAvailable = false;
 
+    /* pass12b (DIAGNOSIS24): advisory mode - the predeposit gate STAMPS its
+     * verdict (WALKGATE line) but never vetoes. Trial 77+79: the fail-closed
+     * unknown-word veto blocks 100% of arms on marble (kernel always wakes a
+     * real task outside the modeled window); the upstream PR#960 handshake
+     * only works through a fired requeue. */
+    inline constexpr bool kWalkGateAdvisory = true;
+
     /* struct task_struct pi-field offsets for the task-side gate (plain data;
      * the device glue fills it from the profile getters, host tests from the
      * pinned literals above). */
