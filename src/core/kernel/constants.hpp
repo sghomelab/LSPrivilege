@@ -21,9 +21,8 @@ namespace ghostlock::kernel {
     inline constexpr unsigned long MM_STRUCT_SZ = 0x500;
 
     inline constexpr unsigned MM_ORDER = 3;
-    /* pass12 (PR#960 fix 5): 9 partial pages measured for the 5.10.236 spray
-     * coverage on the target device (was 5). */
-    inline constexpr unsigned MM_PARTIALS = 9;
+    /* marble (SM7475) tuned value; PR#960's 9 was measured on the 12S Pro (SM8475) and breaks the marble mm leak (trial 78). */
+    inline constexpr unsigned MM_PARTIALS = 5;
 
     inline constexpr unsigned long ORDER3_SIZE = PAGE_SIZE << MM_ORDER;
     inline constexpr unsigned long SKB_SEND_SIZE = ORDER3_SIZE * 2;
