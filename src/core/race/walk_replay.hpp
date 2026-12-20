@@ -495,6 +495,40 @@ namespace ghostlock::walkreplay {
         return {false, "header-node-mismatch"};
     }
 
+    /* ---- pass8 (DIAGNOSIS20): the +0x38 readability contract --------------
+     * Trial-74 oops decode: the fatal load is LDR x9,[x8,#0x38] - the
+     * waiter->lock word (struct rt_mutex_waiter lock@0x38,
+     * /tmp/glk-src/v510236_rtmutex_common.h:31) that rtmutex.c:537 compares
+     * (chain-change check), :579 follows ([4] next lock) and that
+     * rt_mutex_top_waiter's BUG_ON(w->lock == lock)
+     * (v510236_rtmutex_common.h:60) loads for every top-waiter candidate. The
+     * faulting base was a dangling/planted object whose +0x38 target was NOT a
+     * readable owned page (slab-freelist-class garbage VA; the md_history
+     * NULL-deref/garbage-VA family). The planter stamps every node's +0x38
+     * with its own lock VA (memory/payload_builder.cpp build_rt_mutex_waiter_node
+     * +0x38 store; support/util.cpp W0/slot plants), so the contract holds AT
+     * PLANT TIME; what nothing checked before pass8 was that the word STILL
+     * resolves inside the owned spray extent at FIRE time - a stamp-to-fire
+     * recycle/overwrite leaves the walk following a foreign pointer. This pure
+     * verdict layer makes the contract enforceable host-side and on-device:
+     * the +0x38 target must be a nonzero VA inside [owned_lo, owned_hi) - the
+     * sprayed chunk image the plant occupies. Fail closed: a zero target and
+     * an unset/empty extent are NEVER ok. */
+    struct Plus38Readability {
+        bool ok = false;
+        const char *why = nullptr; /* non-null only when !ok */
+    };
+
+    [[nodiscard]] inline Plus38Readability plus38_readability(
+            std::uint64_t plus38_target,
+            std::uint64_t owned_lo, std::uint64_t owned_hi) noexcept {
+        if (owned_hi <= owned_lo) return {false, "plus38-no-range"};
+        if (plus38_target == 0) return {false, "plus38-null"};
+        if (plus38_target < owned_lo || plus38_target >= owned_hi)
+            return {false, "plus38-outside-owned"};
+        return {true, nullptr};
+    }
+
     /* ---- Part 3: on-device pre-fire gate ---------------------------------
      * A compact, allocation-free wrapper that runs the SAME replay() over the
      * ACTUAL bytes the walk will read (the deposit words + planted pointers),
@@ -517,6 +551,11 @@ namespace ghostlock::walkreplay {
         /* actual stack-waiter (deposit) words */
         std::uint64_t sw_pc, sw_right, sw_left, sw_task, sw_lock, sw_prio;
         std::int32_t task_prio;
+        /* pass8 (DIAGNOSIS20): the owned spray extent [lo, hi) that the walked
+         * node's +0x38 (lock) target must land in. Both device gates inject it
+         * from heap.current.base + attack::kPayloadChunkSize; an unset/empty
+         * extent fails closed (plus38_readability). */
+        std::uint64_t owned_lo, owned_hi;
     };
 
     inline Verdict walk_gate(const GateIn &in) {
@@ -589,6 +628,30 @@ namespace ghostlock::walkreplay {
                 rv.phase = WalkPhase::Main;
                 rv.va = in.lock_root;
                 rv.val = in.node_va; /* the expected stamp */
+            }
+        }
+        /* pass8 (DIAGNOSIS20): upgrade a CLEAN walk whose planted node's +0x38
+         * (lock) word no longer resolves inside the owned spray extent - the
+         * trial-74 fault class (LDR x9,[x8,#0x38] on a dangling/planted base).
+         * The load-only replay cannot see it either: with rb_leftmost=0 the
+         * top_waiter BUG_ON(w->lock==lock) load never runs in the model, and
+         * the chain waiter's own ->lock comes from the modeled stack words -
+         * so a foreign +0x38 target replays SAFE while the kernel follows it.
+         * Same additive rule as the coherence guard above: fires only on a
+         * still-safe walk (an unsafe replay keeps its more specific finding);
+         * Main phase => the predeposit veto stands it on ANY prio word. */
+        if (rv.safe) {
+            const Plus38Readability p38 =
+                    plus38_readability(in.node_lock, in.owned_lo,
+                                       in.owned_hi);
+            if (!p38.ok) {
+                rv.safe = false;
+                rv.field = "owner+0x38";
+                rv.src = "prewalk";
+                rv.why = p38.why;
+                rv.phase = WalkPhase::Main;
+                rv.va = in.node_va + kWLock; /* the +0x38 word's address */
+                rv.val = in.node_lock;       /* the target it names */
             }
         }
         return rv;

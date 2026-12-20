@@ -162,6 +162,12 @@ namespace {
         in.sw_lock = kLock;
         in.sw_prio = 140;
         in.task_prio = 121;
+        /* pass8 (DIAGNOSIS20): the owned extent - the S9 page image itself
+         * ([kPage, kPage+0x8000)); every planted VA of this graph (kLock,
+         * kNode, kIn0, kFakeTask) lands inside it, matching the device glue's
+         * heap.current.base + attack::kPayloadChunkSize injection. */
+        in.owned_lo = kPage;
+        in.owned_hi = kPage + 0x8000;
         return in;
     }
 
@@ -673,6 +679,121 @@ int main() {
         /* (A2) the seam ran once per end-to-end vector. */
         assert(gate_calls == 3);
         std::printf("coherence gate seam calls = %zu\n", gate_calls);
+    }
+
+    // ---- pass8 (DIAGNOSIS20): +0x38 readability vectors --------------------
+    // Trial 74's fatal load is LDR x9,[x8,#0x38] - the waiter->lock word
+    // (rtmutex.c:537 compare / :579 follow / the top_waiter BUG_ON load at
+    // rtmutex_common.h:60). The planter stamps every node's +0x38 with its own
+    // lock VA, but nothing checked at FIRE time that the word still lands
+    // inside the owned spray extent - a stamp-to-fire recycle leaves the walk
+    // following a foreign pointer (the md_history garbage-VA family). The
+    // load-only replay cannot see the class either: with rb_leftmost=0 the
+    // top_waiter BUG_ON load never runs in the model. plus38_readability + the
+    // walk_gate upgrade make the contract a pre-fire finding; these vectors
+    // pin the helper matrix, the gate flip, the additive-only rule and the
+    // predeposit veto interaction.
+    {
+        /* (D0) the pure helper matrix: interior + both edges ok; zero target,
+         * outside-owned and an unset extent fail closed with distinct whys. */
+        assert(plus38_readability(kLock, kPage, kPage + 0x8000).ok);
+        assert(plus38_readability(kPage, kPage, kPage + 0x8000).ok); /* lo edge */
+        assert(plus38_readability(kPage + 0x7FF8, kPage, kPage + 0x8000).ok); /* hi edge */
+        assert(!plus38_readability(0, kPage, kPage + 0x8000).ok);
+        assert(std::strcmp(plus38_readability(0, kPage, kPage + 0x8000).why,
+                           "plus38-null") == 0);
+        assert(!plus38_readability(kPage - 8, kPage, kPage + 0x8000).ok);
+        assert(std::strcmp(plus38_readability(kPage - 8, kPage, kPage + 0x8000).why,
+                           "plus38-outside-owned") == 0);
+        assert(!plus38_readability(kPage + 0x8000, kPage, kPage + 0x8000).ok); /* hi exclusive */
+        assert(!plus38_readability(kLock, 0, 0).ok /* fail closed: no extent */);
+        assert(std::strcmp(plus38_readability(kLock, 0, 0).why,
+                           "plus38-no-range") == 0);
+
+        std::size_t gate_calls = 0;
+        const auto counted_gate = [&gate_calls](const GateIn &in) {
+            gate_calls++;
+            return walk_gate(in);
+        };
+
+        /* (D1) clean sentinel plant, +0x38 OUTSIDE the owned extent: the
+         * replay comes back SAFE (invisible class), so the contract must flip
+         * it. Main phase => the veto stands on BOTH baseline words. */
+        {
+            GateIn in = fill_gate(0);
+            in.node_prio = 0xFFFFFFFFu;
+            in.task_prio = 139;
+            in.node_lock = kPage - 8; /* foreign-but-plausible VA */
+            Verdict v = counted_gate(in);
+            std::printf("\nplus38 (outside owned): replay-flip=%s "
+                        "field=%s why=%s -> %s\n",
+                        v.safe ? "SAFE (BAD)" : "UNSAFE (ok)",
+                        v.field ? v.field : "-",
+                        v.why ? v.why : "-",
+                        predeposit_prio_veto(v, in.node_prio) ? "VETO (ok)"
+                                                              : "proceed (BAD)");
+            assert(!v.safe);
+            assert(v.field != nullptr &&
+                   std::strcmp(v.field, "owner+0x38") == 0);
+            assert(v.src != nullptr && std::strcmp(v.src, "prewalk") == 0);
+            assert(v.why != nullptr &&
+                   std::strcmp(v.why, "plus38-outside-owned") == 0);
+            assert(v.phase == WalkPhase::Main);
+            assert(v.va == kNode + kWLock && v.val == kPage - 8);
+            assert(predeposit_prio_baseline(in.node_prio));
+            assert(predeposit_prio_veto(v, in.node_prio)); /* stands */
+            assert(predeposit_prio_veto(v, kPredepositTemplatePrio)); /* template too */
+        }
+
+        /* (D2) zero +0x38 word: fail closed (plus38-null). */
+        {
+            GateIn in = fill_gate(0);
+            in.node_prio = 0xFFFFFFFFu;
+            in.node_lock = 0;
+            Verdict v = counted_gate(in);
+            assert(!v.safe);
+            assert(v.field != nullptr &&
+                   std::strcmp(v.field, "owner+0x38") == 0);
+            assert(v.why != nullptr &&
+                   std::strcmp(v.why, "plus38-null") == 0);
+        }
+
+        /* (D3) ADDITIVE ONLY: an already-unsafe replay keeps its own finding -
+         * the upgrade fires on SAFE walks only (the pass7.4 rule). S9 shape
+         * (node_prio=200 > task_prio => leftmost insert => the wake closure)
+         * PLUS a bad +0x38: the finding stays the wake closure, not owner+0x38. */
+        {
+            GateIn in = fill_gate(0);
+            in.node_prio = 200;
+            in.task_prio = 121;
+            in.node_lock = kPage - 8;
+            Verdict v = counted_gate(in);
+            std::printf("plus38 (additive rule): field=%s phase=%s\n",
+                        v.field ? v.field : "-",
+                        v.phase == WalkPhase::WakeContinuation ? "wake"
+                                                               : "main");
+            assert(!v.safe);
+            assert(v.phase == WalkPhase::WakeContinuation);
+            assert(v.field == nullptr ||
+                   std::strcmp(v.field, "owner+0x38") != 0);
+        }
+
+        /* (D4) coherent + inside-extent + sentinel: unchanged SAFE, no
+         * regression under the new guard (the B2 contract re-pinned). */
+        {
+            GateIn in = fill_gate(0);
+            in.node_prio = 0xFFFFFFFFu;
+            in.task_prio = 139;
+            Verdict v = counted_gate(in);
+            std::printf("plus38 (healthy plant): %s\n",
+                        v.safe ? "SAFE (ok)" : "UNSAFE (BAD)");
+            assert(v.safe);
+            assert(!predeposit_prio_veto(v, in.node_prio));
+        }
+
+        /* (D5) the seam ran once per end-to-end vector. */
+        assert(gate_calls == 4);
+        std::printf("plus38 gate seam calls = %zu\n", gate_calls);
     }
 
     std::printf("\nALL WALK-REPLAY CHECKS PASSED\n");

