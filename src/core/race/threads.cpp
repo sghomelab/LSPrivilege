@@ -1113,7 +1113,10 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
                  * kernel-range wake-target load failure at wake_task->pi_lock,
                  * 12/12 arms stalled). Any OTHER word = a live kernel node (the
                  * S9 class) => veto, fail closed; findings outside the wake
-                 * closure stand and veto with their own field. */
+                 * closure stand and veto with their own field. pass11
+                 * (DIAGNOSIS23) refines the downgrade to NAMED why tokens only:
+                 * an UNNAMED (unknown) finding now vetoes - see the fail-closed
+                 * UNNAMED-word rule in walk_replay.hpp. */
                 /* Two-sided consistency: the hermetic walkreplay baseline word
                  * must stay the spray builder's stamp. */
                 static_assert(walkreplay::kPredepositTemplatePrio ==
@@ -1121,6 +1124,19 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
                                       kernel::FAKE_WAITER_PRIO));
                 const bool gate_veto =
                         walkreplay::predeposit_prio_veto(gv, gin.node_prio);
+                /* pass11 (DIAGNOSIS23): the unknown-word veto case - a baseline
+                 * prio word plus a wake-closure finding the model could NOT
+                 * name (why=unknown/null/unrecognized). Trial 76's fired attempt
+                 * proceeded exactly here and died inside sched_setattr. The
+                 * skip mechanic is IDENTICAL to UNSAFE (gate_safe=false feeds
+                 * the ABORT chain below: attempt skipped, no CMP_REQUEUE_PI,
+                 * deposit unconsumed, ROUTE_RETRYABLE step 22); only the stamp
+                 * differs: verdict=VETO and why=unknown-<word:016x> carry the
+                 * unrecognized word, so the next trial prints the exact pointer
+                 * the kernel would later fault around. */
+                const bool unknown_veto =
+                        gate_veto && walkreplay::predeposit_unknown_veto(
+                                             gv, gin.node_prio);
                 /* pass7.2 glue fix: the RULE is the decision. pass7.1 kept
                  * gate_safe = gv.safe and only forced it false inside the veto
                  * branch, so a DOWNGRADED (proceeding) baseline arm still hit
@@ -1137,14 +1153,28 @@ ghostlock::route::RouteStatus ghostlock::race::PiRace::run() noexcept {
                      * finding keeps its field+why for trace diagnostics. */
                     gate_field = gv.safe ? nullptr : gv.field;
                 }
+                /* Stamp why-token: NAMED findings keep their bare why (every
+                 * non-unknown path stays bit-identical); the unknown-veto
+                 * stamps the observed word per the pass11 grammar. */
+                char unknown_why[32];
+                const char *why_tok = gv.why ? gv.why : "-";
+                if (unknown_veto) {
+                    (void) snprintf(
+                            unknown_why, sizeof(unknown_why), "unknown-%016llx",
+                            (unsigned long long)
+                                    walkreplay::unknown_stamp_word(gv));
+                    why_tok = unknown_why;
+                }
                 (void) snprintf(
                         gateline, sizeof(gateline),
                         "WALKGATE arm_id=%d verdict=%s field=%s why=%s "
                         "src=predeposit node_prio=%016llx lock_root=%016llx "
                         "lock_owner=%016llx",
-                        arm_id.load(), gate_safe ? "SAFE" : "UNSAFE",
+                        arm_id.load(),
+                        unknown_veto ? "VETO"
+                                     : (gate_safe ? "SAFE" : "UNSAFE"),
                         gate_field ? gate_field : "-",
-                        gv.why ? gv.why : "-",
+                        why_tok,
                         (unsigned long long) gin.node_prio,
                         (unsigned long long) gin.lock_root,
                         (unsigned long long) gin.lock_owner);

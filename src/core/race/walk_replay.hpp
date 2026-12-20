@@ -1162,7 +1162,9 @@ namespace ghostlock::walkreplay {
      * PATH: every finding tagged WalkPhase::WakeContinuation - exactly the
      * fields recorded inside wake_up_process(), i.e. {wake_task->state,
      * wake_task->pi_lock, wake_task->sched_class, sched_class->enqueue_task}
-     * with ANY why (load-failure, image-indexed, user) - proceeds. Rationale:
+     * with a NAMED why (image-indexed/user) - proceeds (pass11: an UNNAMED
+     * word vetoes instead; see the fail-closed UNNAMED-word rule above).
+     * Rationale:
      * the deterministic template stamp (140) vs the device trigger prio (120 +
      * PSELECT_CONSUMER_NICE = 139) sorts the requeued waiter LEFT of the
      * template node, rb_leftmost moves onto the LIVE stack waiter and the
@@ -1174,15 +1176,79 @@ namespace ghostlock::walkreplay {
      * (pass7.1: only sched_class->enqueue_task/image-indexed, the HOST-modeled
      * shape where fill_gate parks the wake target inside the wide image window)
      * misses the DEVICE shape: the template carries REAL kernel-range task
-     * pointers, so the wake walk dies at a LOAD - field=wake_task->pi_lock,
-     * why=unknown - a different field+why, and vetoed 12/12 arms (stall).
-     * Findings OUTSIDE the wake path (entry->prio, lock/tree/task provenance,
-     * top_waiter->task, ...) stand and veto with their own field. */
+     * pointers, so the wake walk dies at a LOAD - field=wake_task->pi_lock -
+     * and vetoed 12/12 arms (stall). pass11 (DIAGNOSIS23) refines the closure
+     * rule BY WHY: the downgrade survives for NAMED findings (the recognized
+     * shapes above), but an UNNAMED word (why=unknown/null/unrecognized) STANDS
+     * and vetoes even on a baseline word - trial 76's fired attempt passed
+     * through exactly that hole and died inside the syscall. Findings OUTSIDE
+     * the wake path (entry->prio, lock/tree/task provenance, top_waiter->task,
+     * ...) stand and veto with their own field on ANY prio word. */
+    /* ---- pass11 (DIAGNOSIS23): the fail-closed UNNAMED-word rule ----------
+     * Trial 76 (pass-9-era log lines): every armed attempt stamped
+     * "WALKGATE ... verdict=SAFE field=wake_task->pi_lock why=unknown
+     * src=predeposit node_prio=...8c" and the LAST one FIRED - then died
+     * inside the sched_setattr walk (zero SYSPOST lines). why=unknown is the
+     * model failing to NAME what it loaded: the device slide_init_task() page
+     * offset (0xE80 in trial 76) pushes the +0x9EC pi_lock load past the
+     * single-page image window, the VA matches no region, and the replay
+     * records an unclassifiable failure. The pass7.2 downgrade let it through
+     * ("could not verify, merely did not fail"); the pass-11 directive is
+     * absolute: NEVER proceed on a word the gate cannot name.
+     *
+     * NAMED vs UNNAMED: the replay attaches provenance names to every finding
+     * it CAN classify - "image-indexed" (second-level deref of an image value)
+     * and "user" (user-range VA). Those are the RECOGNIZED shapes: on a
+     * baseline prio word they keep the pass7.2 wake-closure downgrade and
+     * PROCEED (the trials-70/71/72 stall-safety contract: the host-modeled
+     * plant shape must keep firing). Anything else - "unknown", null, or any
+     * future token outside the named set - is UNNAMED: the arm is VETOed with
+     * the same skip mechanic as UNSAFE (ROUTE_RETRYABLE step 22, deposit
+     * unconsumed, backend retry re-sprays; skips are free).
+     *
+     * Stamp grammar (threads.cpp glue): the unknown-veto prints
+     *   WALKGATE arm_id=<n> verdict=VETO field=<same field>
+     *        why=unknown-<word:016x> src=predeposit ...
+     * where <word> is the unrecognized word the model observed: the stored
+     * VALUE when the failure captured one (store-miss findings carry the
+     * word being stored), otherwise the unclassifiable ADDRESS the load
+     * targeted (load misses never read a value: val==0 by construction). The
+     * address is the garbage pointer's page - the next trial prints exactly
+     * what the kernel would later fault around. */
+    [[nodiscard]] inline bool walk_finding_named(const char *why) noexcept {
+        return why != nullptr &&
+               (std::strcmp(why, "image-indexed") == 0 ||
+                std::strcmp(why, "user") == 0);
+    }
+
+    /* True when gv is the pass-11 unknown-word case: baseline prio word +
+     * WakeContinuation-phase finding + UNNAMED why. The veto itself is baked
+     * into predeposit_prio_veto(); the glue ORs this predicate only to pick
+     * the stamp form (verdict=VETO + why=unknown-<word>). */
+    [[nodiscard]] inline bool predeposit_unknown_veto(const Verdict &gv,
+            std::uint64_t node_prio) noexcept {
+        if (!predeposit_prio_baseline(node_prio)) return false; /* hot: separate case */
+        if (gv.safe) return false;                              /* clean plant */
+        if (gv.phase != WalkPhase::WakeContinuation) return false;
+        return !walk_finding_named(gv.why);
+    }
+
+    /* The word stamped as why=unknown-<word:016x>: the observed value when the
+     * model captured one (store-miss findings carry the stored word), else the
+     * unclassifiable load address (load-miss findings record val=0). */
+    [[nodiscard]] inline std::uint64_t unknown_stamp_word(
+            const Verdict &gv) noexcept {
+        return gv.val != 0 ? gv.val : gv.va;
+    }
+
     [[nodiscard]] inline bool predeposit_prio_veto(const Verdict &gv,
                                                    std::uint64_t node_prio) noexcept {
         if (!predeposit_prio_baseline(node_prio)) return true; /* hot */
         if (gv.safe) return false;                             /* clean plant */
-        return gv.phase != WalkPhase::WakeContinuation; /* non-wake stands */
+        if (gv.phase != WalkPhase::WakeContinuation) return true; /* non-wake stands */
+        /* pass11: the wake closure downgrades ONLY named findings; an unnamed
+         * (unknown/null/unrecognized) word fails closed. */
+        return !walk_finding_named(gv.why);
     }
 
 } // namespace ghostlock::walkreplay

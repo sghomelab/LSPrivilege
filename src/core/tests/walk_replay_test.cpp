@@ -492,8 +492,14 @@ int main() {
             return in;
         };
         /* (i) BASELINE word + device-shape wake load failure: the replay is
-         * UNSAFE at wake_task->pi_lock (tagged WakeContinuation) and the rule
-         * PROCEEDS - this is the trial-71 stall regression. */
+         * UNSAFE at wake_task->pi_lock (tagged WakeContinuation, why=unknown).
+         * pass7.2 PROCEEDED here - the trial-71 stall fix. pass11 (DIAGNOSIS23)
+         * SUPERSEDES the pass-through for UNNAMED findings: trial 76's fired
+         * attempt went through exactly this hole and died inside the syscall,
+         * so why=unknown now VETOS (skip is cheap; the stamp carries the
+         * unrecognized word - U-series below). The trial-71 stall lesson
+         * survives for NAMED whys: vectors (d)/(iii)/U2 keep image-indexed and
+         * user proceeding on baseline words. */
         {
             GateIn in = device_shape(kPredepositTemplatePrio);
             Verdict v = counted_gate(in);
@@ -503,15 +509,17 @@ int main() {
                         v.field ? v.field : "-",
                         v.why ? v.why : "-",
                         v.phase == WalkPhase::WakeContinuation ? "wake" : "main",
-                        predeposit_prio_veto(v, in.node_prio) ? "VETO (BAD)"
-                                                              : "proceed (ok)");
+                        predeposit_prio_veto(v, in.node_prio) ? "VETO (ok)"
+                                                              : "proceed (BAD)");
             assert(!v.safe);
             assert(v.field != nullptr &&
                    std::strcmp(v.field, "wake_task->pi_lock") == 0);
             assert(v.why != nullptr && std::strcmp(v.why, "unknown") == 0);
             assert(v.phase == WalkPhase::WakeContinuation);
             assert(predeposit_prio_baseline(in.node_prio));
-            assert(!predeposit_prio_veto(v, in.node_prio)); /* closure => proceed */
+            assert(predeposit_prio_veto(v, in.node_prio)); /* pass11: unnamed stands */
+            assert(predeposit_unknown_veto(v, in.node_prio)); /* stamp form */
+            assert(unknown_stamp_word(v) == v.va && v.val == 0); /* load-miss */
         }
         /* (ii) Same device shape, HOT word (200): the closure must NOT rescue a
          * hot node - veto regardless of the (still unsafe) replay verdict. */
@@ -529,12 +537,16 @@ int main() {
             assert(!predeposit_prio_baseline(in.node_prio));
             assert(predeposit_prio_veto(v, in.node_prio)); /* hot => veto */
         }
-        /* (iii) Decision-layer closure matrix: EVERY wake-continuation field
-         * with ANY why proceeds on BOTH baseline words and vetoes on a hot
-         * word; non-wake findings - including the near-miss task->pi_lock and
-         * the top_waiter->task hop that selects the wake target - stand even
-         * on a baseline word. Pins the WHOLE closure, not one member, and the
-         * why-independence the device shape requires. */
+        /* (iii) Decision-layer closure matrix, pass11-refined: EVERY wake-
+         * continuation field proceeds on BOTH baseline words for NAMED whys
+         * (image-indexed/user - the recognized planted shapes; trials-70/71/72
+         * stall safety) and vetoes on a hot word regardless; UNNAMED whys
+         * (unknown - and any unrecognized/future/null token) veto even on
+         * baseline words (the trial-76 fired-attempt class); non-wake findings
+         * - including the near-miss task->pi_lock and the top_waiter->task hop
+         * that selects the wake target - stand even on a baseline word. Pins
+         * the WHOLE closure, not one member, and the why-dependence pass11
+         * introduced. */
         {
             const char *wake_fields[] = {"wake_task->state", "wake_task->pi_lock",
                                          "wake_task->sched_class",
@@ -551,9 +563,18 @@ int main() {
                     v.field = f;
                     v.why = w;
                     v.phase = WalkPhase::WakeContinuation;
-                    assert(!predeposit_prio_veto(v, kPredepositTemplatePrio));
-                    assert(!predeposit_prio_veto(v, 0xFFFFFFFFull));
-                    assert(predeposit_prio_veto(v, 200));
+                    if (walk_finding_named(w)) {
+                        /* NAMED: the pass7.2 downgrade survives. */
+                        assert(!predeposit_prio_veto(v, kPredepositTemplatePrio));
+                        assert(!predeposit_prio_veto(v, 0xFFFFFFFFull));
+                    } else {
+                        /* pass11: UNNAMED vetoes on BOTH baseline words. */
+                        assert(predeposit_prio_veto(v, kPredepositTemplatePrio));
+                        assert(predeposit_prio_veto(v, 0xFFFFFFFFull));
+                        assert(predeposit_unknown_veto(v, kPredepositTemplatePrio));
+                        assert(predeposit_unknown_veto(v, 0xFFFFFFFFull));
+                    }
+                    assert(predeposit_prio_veto(v, 200)); /* hot always vetoes */
                     cases += 3;
                 }
             for (const char *f : main_fields) {
@@ -564,6 +585,26 @@ int main() {
                 v.phase = WalkPhase::Main;
                 assert(predeposit_prio_veto(v, kPredepositTemplatePrio));
                 assert(predeposit_prio_veto(v, 0xFFFFFFFFull));
+                cases += 2;
+            }
+            /* pass11: an unrecognized FUTURE token and a null why are unnamed
+             * too - the fail-closed default (never proceed on a word the gate
+             * cannot name). */
+            {
+                Verdict fv{};
+                fv.safe = false;
+                fv.field = "wake_task->pi_lock";
+                fv.why = "future-token";
+                fv.phase = WalkPhase::WakeContinuation;
+                assert(predeposit_prio_veto(fv, kPredepositTemplatePrio));
+                assert(predeposit_unknown_veto(fv, kPredepositTemplatePrio));
+                Verdict nv{};
+                nv.safe = false;
+                nv.field = "wake_task->pi_lock";
+                nv.why = nullptr;
+                nv.phase = WalkPhase::WakeContinuation;
+                assert(predeposit_prio_veto(nv, kPredepositTemplatePrio));
+                assert(predeposit_unknown_veto(nv, kPredepositTemplatePrio));
                 cases += 2;
             }
             Verdict clean{}; /* safe verdict: baseline proceeds */
@@ -1318,6 +1359,164 @@ int main() {
             assert(std::strcmp(line,
                                "DIAGNOSIS21 entry=requeue hops=1 verdict=ok") ==
                    0);
+        }
+    }
+
+    // ---- pass11 (DIAGNOSIS23): fail-closed unknown-veto vectors -------------
+    // Spec req #2 stall-safety contract, all three regression cases: (1) the
+    // recognized-clean baseline word -> proceed (not vetoed); (2) a recognized
+    // planted shape -> proceed; (3) an unknown word -> veto + the stamp carries
+    // the ACTUAL word. Plus the stamp-grammar pin, the bit-identical named-why
+    // SAFE path, and the (B) dormancy math (a value-incapable reader would
+    // veto every arm - why the flag stays false until a content read lands).
+    {
+        /* (U1) recognized-clean baseline -> PROCEED: a safe replay on either
+         * baseline word never vetoes and never takes the unknown-stamp form. */
+        {
+            Verdict clean{};
+            clean.safe = true;
+            assert(!predeposit_prio_veto(clean, kPredepositTemplatePrio));
+            assert(!predeposit_prio_veto(clean, 0xFFFFFFFFull));
+            assert(!predeposit_unknown_veto(clean, kPredepositTemplatePrio));
+            assert(!predeposit_unknown_veto(clean, 0xFFFFFFFFull));
+        }
+
+        /* (U2) recognized planted shape -> PROCEED: baseline word + wake
+         * closure + NAMED why keeps the pass7.2 downgrade (trials-70/71/72:
+         * the host-modeled plant shape must keep firing). */
+        {
+            for (const char *w : {"image-indexed", "user"}) {
+                Verdict v{};
+                v.safe = false;
+                v.field = "wake_task->pi_lock";
+                v.why = w;
+                v.phase = WalkPhase::WakeContinuation;
+                assert(!predeposit_prio_veto(v, kPredepositTemplatePrio));
+                assert(!predeposit_prio_veto(v, 0xFFFFFFFFull));
+                assert(!predeposit_unknown_veto(v, kPredepositTemplatePrio));
+            }
+        }
+
+        /* (U3) unknown word -> VETO + the stamp contains the word, end-to-end
+         * through the REAL replay: the device-shape factory (pass7.2 block) -
+         * narrow image window at the base of init_task's page, so the state
+         * load resolves as Image and the NEXT load (+0x9EC pi_lock) falls past
+         * the window -> region miss -> why=unknown with val=0 (load misses
+         * never read a value) and va = the unclassifiable address. The stamp
+         * grammar replicates the glue (threads.cpp WALKGATE site). */
+        {
+            constexpr std::int32_t kDeviceTaskPrio = 139;
+            GateIn in = fill_gate(0);
+            in.node_prio = kPredepositTemplatePrio;
+            in.task_prio = kDeviceTaskPrio;
+            in.sw_task = kInitTask;
+            in.sw_left = 0;
+            in.img_base = kInitTask;
+            in.img_end = kInitTask + 8;
+            const Verdict v = walk_gate(in);
+            assert(!v.safe);
+            assert(v.field != nullptr &&
+                   std::strcmp(v.field, "wake_task->pi_lock") == 0);
+            assert(v.why != nullptr && std::strcmp(v.why, "unknown") == 0);
+            assert(v.phase == WalkPhase::WakeContinuation);
+            assert(predeposit_prio_veto(v, in.node_prio));
+            assert(predeposit_unknown_veto(v, in.node_prio));
+            const std::uint64_t word = unknown_stamp_word(v);
+            assert(word == v.va && v.val == 0);
+            assert(word == kInitTask + kTPiLock); /* the unclassifiable load VA */
+            char unknown_why[32];
+            char line[192];
+            (void) snprintf(unknown_why, sizeof(unknown_why), "unknown-%016llx",
+                            (unsigned long long) word);
+            (void) snprintf(line, sizeof(line),
+                            "WALKGATE arm_id=%d verdict=%s field=%s why=%s "
+                            "src=predeposit node_prio=%016llx lock_root=%016llx "
+                            "lock_owner=%016llx",
+                            0, "VETO", v.field ? v.field : "-", unknown_why,
+                            (unsigned long long) in.node_prio,
+                            (unsigned long long) in.lock_root,
+                            (unsigned long long) in.lock_owner);
+            std::printf("unknown-veto stamp (U3): %s\n", line);
+            assert(std::strstr(line, "verdict=VETO") != nullptr);
+            assert(std::strstr(line, "why=unknown-") != nullptr);
+            char want[32];
+            (void) snprintf(want, sizeof(want), "unknown-%016llx",
+                            (unsigned long long) word);
+            assert(std::strstr(line, want) != nullptr); /* word verbatim */
+        }
+
+        /* (U3b) word-selection helper, both branches: a store-miss finding
+         * captured the stored VALUE (the garbage word itself - the trial-74
+         * 0x5dd7376720 class); a load-miss finding records val=0 and stamps
+         * its unclassifiable address instead. Grammar: the trial-74 garbage
+         * formats as unknown-0000005dd7376720. */
+        {
+            Verdict sv{};
+            sv.safe = false;
+            sv.why = "unknown";
+            sv.va = 0xffffff8012345000ULL;
+            sv.val = 0x5dd7376720ULL; /* the carried fault word */
+            assert(unknown_stamp_word(sv) == 0x5dd7376720ULL);
+            char tok[32];
+            (void) snprintf(tok, sizeof(tok), "unknown-%016llx",
+                            (unsigned long long) unknown_stamp_word(sv));
+            assert(std::strcmp(tok, "unknown-0000005dd7376720") == 0);
+            Verdict lv{};
+            lv.safe = false;
+            lv.why = "unknown";
+            lv.va = 0xffffff802a79bec0ULL; /* init_task page + 0x9EC-class */
+            lv.val = 0;
+            assert(unknown_stamp_word(lv) == lv.va);
+        }
+
+        /* (U4) named-why proceeds stay BIT-IDENTICAL at the stamp layer: the
+         * glue prints verdict=SAFE + the bare why (no word suffix, no VETO
+         * token) for a downgraded NAMED finding - the pass7.2 contract
+         * re-pinned against the pass11 stamp change. */
+        {
+            Verdict v{};
+            v.safe = false;
+            v.field = "sched_class->enqueue_task";
+            v.why = "image-indexed";
+            v.phase = WalkPhase::WakeContinuation;
+            assert(!predeposit_prio_veto(v, kPredepositTemplatePrio));
+            assert(!predeposit_unknown_veto(v, kPredepositTemplatePrio));
+            char line[192];
+            const char *why_tok = v.why ? v.why : "-"; /* glue selection */
+            (void) snprintf(line, sizeof(line),
+                            "WALKGATE arm_id=%d verdict=%s field=%s why=%s "
+                            "src=predeposit node_prio=%016llx lock_root=%016llx "
+                            "lock_owner=%016llx",
+                            0, "SAFE", v.field ? v.field : "-", why_tok,
+                            (unsigned long long) kPredepositTemplatePrio,
+                            (unsigned long long) kLock,
+                            (unsigned long long) 0);
+            std::printf("named-why stamp (U4): %s\n", line);
+            assert(std::strstr(line, "verdict=SAFE") != nullptr);
+            assert(std::strstr(line, "why=image-indexed") != nullptr);
+            assert(std::strstr(line, "unknown-") == nullptr);
+        }
+
+        /* (U5) (B) dormancy math pin: a VALUE-INCAPABLE reader (presence-only:
+         * rd can never return a word) under a FLIPPED flag marks every subject
+         * unreadable => verified && !ok on EVERY arm => universal veto => the
+         * permanent-stall class trials 70/71/72 prohibit. Executable evidence
+         * for DIAGNOSIS23 §B: kTaskSideReaderAvailable MUST stay false until a
+         * content-capable kernel-read lands (define + flip in one commit). */
+        {
+            const auto presence_only =
+                    [](std::uintptr_t, std::size_t, std::uint64_t &out) {
+                        out = 0;
+                        return false; /* cannot return a value */
+                    };
+            const TaskSideVerdict v = task_side_gate(
+                    kInitTask, 0, presence_only, kPage, kPage + 0x8000,
+                    TaskSideOffsets{kTPiLock, kTPiWaiters, kTPiBlockedOn});
+            assert(v.verified && !v.ok);
+            assert(v.fail.unreadable);
+            assert(v.fail.field != nullptr &&
+                   std::strcmp(v.fail.field, "wake_pi_lock") == 0);
+            assert(!kTaskSideReaderAvailable); /* dormancy is the correct state */
         }
     }
 
