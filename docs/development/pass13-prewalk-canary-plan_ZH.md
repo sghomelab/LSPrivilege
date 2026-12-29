@@ -264,11 +264,34 @@ flowchart TD
 
 ## 进度
 
-- [ ] 批次 1：计划文档 EN + ZH 提交（`pass13:` 前缀）
-- [ ] 批次 2：`walk_replay.hpp` 中 canary 裁决引擎 + stamp 格式化器；
-      `prewalk_canary_test` + Makefile 接线；主机测试全绿
-- [ ] 批次 3：route 接线（钩子、zerocheck 命名、放置 fail-closed、
+- [x] 批次 1：计划文档 EN + ZH 提交（`pass13:` 前缀）— `b678f7c2`
+- [x] 批次 2：`walk_replay.hpp` 中 canary 裁决引擎 + stamp 格式化器；
+      `prewalk_canary_test` + Makefile 接线；主机测试全绿 — `c66eb7be`
+      （38 个二进制，exit 0）
+- [x] 批次 3：route 接线（钩子、zerocheck 命名、放置 fail-closed、
       plant_delta 提升）+ 审计记录；NDK 构建 + lint-tidy + cmp_disasm
+      —— 见下方验证记录
 - [ ] 批次 4：`w1_attempts` 15→25（6 资产）+ defaults 文档 EN/ZH 同步
 - [ ] 推送 `codex/pass13-prewalk-canary` 到 origin（不 force）；报告 SHA + 结果
 - [ ] 设备门禁 + 归档：延后（环境限制，如实报告）
+
+### 批次 3 验证记录
+
+- NDK 构建（`make -C src ghostlock`，NDK r30-beta2）：exit 0，恰好为 2 条既有
+  `-Wsign-conversion` 告警（`tcp_zerocopy_route.cpp:354,381`）；pass13 代码
+  零新增告警。
+- `make -C src lint-tidy`：恰好为 3 条既有基线发现（kernelsnitch/utils.h
+  ArrayBound；cve_2026_43499_backend.cpp ×2）。引擎引入的 1 条新发现
+  （`bugprone-misplaced-widening-cast`，detail 格式化器）已通过把 cast 移入
+  加法内部修复；重跑与基线持平。
+- `tools/cmp_disasm.py build/native/ghostlock.baseline-pass13
+  build/native/ghostlock`：6 个可比攻击函数均为 LAYOUT-SHIFT（指令数/形状
+  相同；无 SHAPE-DIFF、无 DIFF）。2 个 MISSING 的 multicast worker 在两个
+  二进制中都不存在（baseline 自比复现同样的 MISSING 行与 RESULT: FAIL），
+  故 FAIL 判定属既有构建配置事实，非 pass13 回归。
+- 对全部 112 条差异指令的人工复核（AGENTS.md 对非 strict 结果的要求）：每条
+  差异都是 `adrp` 页物化指令，其助记符 + 寄存器操作数字节一致；唯一的变化是
+  页立即数，位移为 0 或 ±0x1000 —— 新增代码/字符串引起的页粒度链接布局重定位
+  （伴随的 `add #imm12` 字未变，因为页位移保持低 12 位不变）。控制流、算术或
+  内存操作数零变化；攻击/准备/回收顺序不变量成立（指令序列等长等形）。按门禁
+  契约归类为已复核的注解级差异。

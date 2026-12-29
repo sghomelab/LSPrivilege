@@ -1579,8 +1579,8 @@ namespace ghostlock::walkreplay {
                                                                     : "-",
                                static_cast<unsigned long long>(in.landed),
                                in.img_base, in.img_end,
-                               static_cast<unsigned long long>(
-                                       in.img_end + kCanaryMinImageGap),
+                               static_cast<unsigned long long>(in.img_end) +
+                                       kCanaryMinImageGap,
                                in.direct_map_end, in.slot_va, v.off,
                                static_cast<unsigned long long>(v.want),
                                static_cast<unsigned long long>(v.got));

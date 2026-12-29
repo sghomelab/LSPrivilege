@@ -287,11 +287,40 @@ Environment deviations (recorded, not silently skipped):
 
 ## Progress
 
-- [ ] Batch 1: plan doc EN + ZH committed (`pass13:` prefix)
-- [ ] Batch 2: canary verdict engine + stamp formatters in `walk_replay.hpp`;
-      `prewalk_canary_test` + Makefile wiring; host tests green
-- [ ] Batch 3: route wiring (hook, zerocheck naming, placement fail-closed,
+- [x] Batch 1: plan doc EN + ZH committed (`pass13:` prefix) — `b678f7c2`
+- [x] Batch 2: canary verdict engine + stamp formatters in `walk_replay.hpp`;
+      `prewalk_canary_test` + Makefile wiring; host tests green — `c66eb7be`
+      (38 binaries, exit 0)
+- [x] Batch 3: route wiring (hook, zerocheck naming, placement fail-closed,
       plant_delta hoist) + audit record; NDK build + lint-tidy + cmp_disasm
+      — see verification record below
 - [ ] Batch 4: `w1_attempts` 15→25 (6 assets) + defaults docs EN/ZH sync
 - [ ] Push `codex/pass13-prewalk-canary` to origin (no force); report SHAs + results
 - [ ] Device gate + archival: DEFERRED (environment limitation, reported)
+
+### Batch 3 verification record
+
+- NDK build (`make -C src ghostlock`, NDK r30-beta2): exit 0, exactly the 2
+  pre-existing `-Wsign-conversion` warnings (`tcp_zerocopy_route.cpp:354,381`);
+  ZERO new warnings from pass13 code.
+- `make -C src lint-tidy`: exactly the 3 pre-existing baseline findings
+  (kernelsnitch/utils.h ArrayBound; cve_2026_43499_backend.cpp ×2). One NEW
+  finding introduced by the engine (`bugprone-misplaced-widening-cast`,
+  detail formatter) was fixed by moving the cast inside the addition;
+  re-run is clean at baseline parity.
+- `tools/cmp_disasm.py build/native/ghostlock.baseline-pass13
+  build/native/ghostlock`: the 6 comparable attack functions report
+  LAYOUT-SHIFT (identical instruction counts/shapes; no SHAPE-DIFF, no
+  DIFF). The 2 MISSING multicast workers are absent from BOTH binaries
+  (baseline-vs-baseline reproduces the same MISSING lines and RESULT: FAIL),
+  so the FAIL verdict is a pre-existing build-configuration fact, not a
+  pass13 regression.
+- Manual review of all 112 differing instructions (required by AGENTS.md for
+  non-strict results): EVERY diff is an `adrp` page-materialization whose
+  mnemonic + register operands are byte-identical; the only operand variation
+  is the page immediate, shifting by 0 or ±0x1000 — page-granular link-layout
+  relocation from the added code/strings (the companion `add #imm12` words are
+  untouched because a page shift preserves the low 12 bits). Zero control-flow,
+  arithmetic or memory-operand changes; the attack/prep/reclaim ordering
+  invariant holds (instruction sequences equal length and shape). Classified
+  as reviewed annotation-level difference per the gate contract.
