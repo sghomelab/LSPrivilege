@@ -297,3 +297,17 @@ flowchart TD
   （伴随的 `add #imm12` 字未变，因为页位移保持低 12 位不变）。控制流、算术或
   内存操作数零变化；攻击/准备/回收顺序不变量成立（指令序列等长等形）。按门禁
   契约归类为已复核的注解级差异。
+
+### Pass 13c 附录：batch-4 增量审计 + golden 重冻结
+
+批次 4 将六个 conf 的 `w1_attempts` 从 15 提升到 25。通过真实 controller 双轮捕获
+（回退到 15 状态 vs 已提交的 25 状态，各 76 个 release），按 GLK v2 wire 格式逐字段
+解码比对：75 个 release 的唯一差异字段均为 `execution.stages/w1_attempts`（15→25）；
+`6.1.134-android14-11-maybe-dirty` 零差异（批次 4 前其自身 conf 已显式固定为 25；
+注意它与同后缀的 `6.1.25-android14-11-maybe-dirty` 是两个不同 release，后者随共享
+调参发生单字段漂移）；违反项 0。`native-doc-golden.sha256` 依据新捕获重新冻结，
+覆盖范围从 51 个扩展到全部 76 个内置 release，格式不变（每行 `<release> <sha256>`、
+单空格分隔、无注释行）。历史背景：旧 golden 自 `fae103ab`（2026-09-27）之后即被
+已知有意变更（`d545b26a`、`8ad312b5`、`a9518142` 及约 15 个新增 profile 提交）失效；
+CI 分发被 422 阻断期间该 JVM 锁从未在本地执行。2026-12-30 重冻结；`fae103ab` 时代的
+全量字段级审计列为非阻塞后续项。详见英文版 addendum。

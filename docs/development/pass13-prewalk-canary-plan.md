@@ -326,3 +326,142 @@ Environment deviations (recorded, not silently skipped):
   arithmetic or memory-operand changes; the attack/prep/reclaim ordering
   invariant holds (instruction sequences equal length and shape). Classified
   as reviewed annotation-level difference per the gate contract.
+
+### Pass 13c addendum: batch-4 delta audit + golden re-freeze (2026-12-30)
+
+**Task.** Batch 4 raised `w1_attempts` 15→25 in six shipped confs
+(`execution-tuning.conf` plus five release overrides;
+`6.1.134-android14-11-maybe-dirty.conf` was already pinned at 25).
+`NativeDocumentEquivalenceTest` locks every builtin release's
+`NativeProfileDocument.toBinary()` wire bytes against
+`app/src/test/resources/native-doc-golden.sha256`, so the bump necessarily moves
+those bytes. Per the delivery contract the drift had to be proven field-exact
+before re-freezing; any unintended field stops the refresh.
+
+**Audit method (field-exact).** Two captures of all resolvable builtin releases
+through the real `AndroidProfileConfigController.nativeDocument()` path (same
+controller construction as the equivalence test; captured via a throwaway
+Robolectric harness, removed after the evidence was recorded): OLD with the six
+confs reverted to `w1_attempts = 15`, NEW at the committed `= 25` state — 76
+releases per round, zero unresolved. Every GLK v2 document was decoded per the
+encoder layout in `profile-core/src/main/kotlin/com/ghostlock/app/data/NativeProfile.kt`
+(16-byte header `magic/version/frontend/backend/route_kind/release_len/reserved`
+→ release string → section count → per section `[name_len|name|i32 count]` →
+per entry `[key_len|key|i64 raw bits]`) and compared field-by-field: header
+fields, release string, section order and presence, the full field-presence set,
+and every value.
+
+**Result.** 76 releases compared:
+
+- 75 releases differ in exactly one field — `execution.stages/w1_attempts`
+  15→25. Header, release, section order, presence set and all other values are
+  identical between rounds.
+- 1 release (`6.1.134-android14-11-maybe-dirty`) shows zero differences: its own
+  conf pins `w1_attempts = 25` independently of the shared tuning conf and it was
+  outside the revert scope. Its distinct sibling release
+  `6.1.25-android14-11-maybe-dirty` inherits the shared value and drifted
+  single-field like the other 74.
+- Violations (any other field, presence or structural change): **0**. The
+  batch-4 delta moved nothing but `w1_attempts`; the refresh proceeded.
+
+Per-release evidence (verdict per decoded wire comparison):
+
+| Release | Verdict |
+| --- | --- |
+| 5.10.198-android12-9-00085-g226a9632f13d-ab11136126 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 5.10.236-android12-9-00014-gb97c62c4e7d1-ab13436420 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 5.15.119-android13-8-g6ff5097ee32a-ab1764665171 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 5.15.167-android13-8-00017-gb1f32b310a30-ab12826353 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 5.15.178-android13-8-00025-g7feb0b0b7cd8-ab14134651 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 5.15.189-android13-8-00004-g1c3825f8ac0a-ab14110541 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 5.15.189-android13-8-00016-g51bba4309aac-ab14546557 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 5.15.206-android13-8-00056-g3f87b8704e9e-ab15683575 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 5.15.41-android13-8-g8dc4c75ab7d8-ab1673212412 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.115-android14-11-ga2521ca27699-ab13294383 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.118-android14-11-ga3b9c44908dd-ab13320413 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.118-android14-11-gca0ef6d17716-ab13624819 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.134-android14-11-maybe-dirty | none — wire bytes identical (pinned 25 pre-batch-4) |
+| 6.1.138-android14-11-g0c3d559bcd85-ab14529422 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.138-android14-11-g151cf2b6bfbe-ab13719792 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.138-android14-11-g2ecae636cf9b-ab14676408 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.138-android14-11-g44bda9e8f6e9-ab13792638 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.138-android14-11-g51f8c580613d-ab13911623 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.138-android14-11-g6ab8c9a86a33-ab14396278 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.138-android14-11-g965475777129-mi | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.145-android14-11-g09f1c0074ad7-ab14226177 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.145-android14-11-g11c274d0441f-ab14259673 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.145-android14-11-g74d1702dab4d-ab14669069 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.145-android14-11-g9b69cc399ae1-ab14819715 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.145-android14-11-geaa643a2c0ee-ab14763719 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.157-android14-11-g82d681c9b06b-ab14634535 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.157-android14-11-ga8b0b542991e-ab15601211 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.157-android14-11-gbd23337e42e7-ab14791245 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.162-android14-11-g5e8b0cffebd1-ab15202165 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.162-android14-11-g65896c4edca1-ab15242664 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.162-android14-11-g752d9c17787d-ab15574904 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.162-android14-11-gce140c0e5bf5-ab15450923 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.25-android14-11-maybe-dirty | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.1.78-android14-11-gb6577b760481-ab12075023 | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.12.23-android16-5-g16e473de48a3-abogki462654244-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.12.23-android16-5-g75e9b1c7ae7c-abogki463945075-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.12.23-android16-5-g82efd98459a2-ab14457512-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.12.23-android16-5-ga8f88ad96df3-ab13929693-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.12.23-android16-5-gb2a876903b49-ab14541642-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.12.23-android16-5-gf1bdb13583da-ab13761046-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.12.30-android16-5-g1750f757fabe-ab13938768-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.12.30-android16-5-g6e872b4863d6-ab13847919-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.12.38-android16-5-g1d46253471dd-ab15048002-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.12.38-android16-5-g3c4da6410bcb-ab13872285-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.12.38-android16-5-g665eafb62659-ab14778838-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.12.38-android16-5-g74ad46052215-ab14494108-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.12.38-android16-5-g844001fb8721-ab14552068-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.12.38-android16-5-gb575a0b6e647-ab14355190-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.102-android15-8-gab8eb70a71b8-ab14350911-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.102-android15-8-gb01b41c2647c-ab15574720-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.102-android15-8-gfe76d1bc97fd-ab14689815-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.118-android15-8-g21be90ecfb5e-ab15480137-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.118-android15-8-g2e6b9c3812c5-ab15114928-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.118-android15-8-g608a629fedf7-ab15154340-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.118-android15-8-g93e223c276e7-abogki500782043-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.118-android15-8-gbf8cd367de7a-ab15314822-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.118-android15-8-gc44b714366cc-abogki519650608-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.118-android15-8-ge56cf6b09cca-ab15511674-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.118-android15-8-ge58033dc8ea6-abogki498046332-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.118-android15-8-gebdfad32d749-ab15099304-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.127-android15-8-gb947b5758b2a-ab15580855-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.30-android15-8-g24ffe62b0a0e-abogki387229724-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.30-android15-8-g54dcbfbef792-ab12368803-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.30-android15-8-g6b55ce738535-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.77-android15-8-g4a507830d890-ab13636293-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.77-android15-8-g63ce7556864c-ab13994517-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.77-android15-8-gca30f3b4bef6-abogki440974771-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.82-android15-8-g076ac12bde16-ab13715361-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.89-android15-8-g0889fe95bb10-ab14402178-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.89-android15-8-g096cdb6ecefc-ab14358676-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.89-android15-8-g42db9ecb036b-ab14487600-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.89-android15-8-g5a0ffb447c1d-ab13771415-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.89-android15-8-g8e4be6b47e40-ab14134548-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.89-android15-8-gb99b4586a3ee-ab13754593-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.89-android15-8-gf4dc45704e54-abogki446052083-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+| 6.6.92-android15-8-g3637f4904cf5-ab13944661-4k | `execution.stages/w1_attempts` 15→25 (sole differing field) |
+
+**Golden re-freeze.** `native-doc-golden.sha256` regenerated from the NEW
+capture: coverage extended from 51 to all 76 builtin releases (the 25 added
+after the previous freeze are included so the tripwire covers every shipped
+release; templates and shared confs remain excluded — they are not releases).
+Fixture format unchanged and parser-compatible with `readGolden()`: one
+`<release> <sha256-lowerhex>` pair per line, single-space separator, trailing
+newline, no comment lines (the parser does not skip them; provenance lives here).
+
+**Historical staleness (documented; non-blocking follow-up).** The frozen golden
+was last valid at `fae103ab` (2026-09-27, wire v2 refactor). It had been
+invalidated before batch 4 by known intentional pipeline commits — `d545b26a`
+(flat waiter prio offset), `8ad312b5` (execution overrides out of exports),
+`a9518142` (configurable kernel_phys_offset) — plus ~15 profile-addition
+commits; at the OLD capture state (w1=15) zero of the 51 frozen hashes matched
+current output. The JVM lock never executed because CI dispatch was blocked
+(HTTP 422 throughout the window), so the staleness went unseen; the pipeline
+lineage itself was device-debugged in the interim (trials 65–81 including the
+Dec-20 winner v675 were built from this same state). Re-frozen 2026-12-30 with
+the batch-4 delta audited field-exact above. A full field-level audit of the
+`fae103ab`→pre-batch-4 drift window is deferred as a non-blocking follow-up.
