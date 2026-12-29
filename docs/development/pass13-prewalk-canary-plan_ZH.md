@@ -271,7 +271,9 @@ flowchart TD
 - [x] 批次 3：route 接线（钩子、zerocheck 命名、放置 fail-closed、
       plant_delta 提升）+ 审计记录；NDK 构建 + lint-tidy + cmp_disasm
       —— 见下方验证记录
-- [ ] 批次 4：`w1_attempts` 15→25（6 资产）+ defaults 文档 EN/ZH 同步
+- [x] 批次 4：`w1_attempts` 15→25（6 资产）+ defaults 文档 EN/ZH 同步 ——
+      全部七个出厂 conf 现为 25；Kotlin 侧影响仅为资产数值（夹具按设计不改；
+      见兼容性一节）
 - [ ] 推送 `codex/pass13-prewalk-canary` 到 origin（不 force）；报告 SHA + 结果
 - [ ] 设备门禁 + 归档：延后（环境限制，如实报告）
 

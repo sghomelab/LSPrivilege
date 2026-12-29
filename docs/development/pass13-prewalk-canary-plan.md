@@ -294,7 +294,9 @@ Environment deviations (recorded, not silently skipped):
 - [x] Batch 3: route wiring (hook, zerocheck naming, placement fail-closed,
       plant_delta hoist) + audit record; NDK build + lint-tidy + cmp_disasm
       — see verification record below
-- [ ] Batch 4: `w1_attempts` 15→25 (6 assets) + defaults docs EN/ZH sync
+- [x] Batch 4: `w1_attempts` 15→25 (6 assets) + defaults docs EN/ZH sync —
+      all seven shipped confs now read 25; Kotlin-side impact is asset values
+      only (fixtures unchanged by design; see Compatibility section)
 - [ ] Push `codex/pass13-prewalk-canary` to origin (no force); report SHAs + results
 - [ ] Device gate + archival: DEFERRED (environment limitation, reported)
 
