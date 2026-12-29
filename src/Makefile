@@ -124,7 +124,7 @@ NATIVE_HOST_TESTS := \
   run_state_test address_space_test cpp_link_probe_test \
   write_guard_test trial_log_test trigger_guard_test trial_signal_test \
   rt_mutex_plant_test plant_canary_test walk_sim_test walk_replay_test \
-  pregate_test
+  prewalk_canary_test pregate_test
 
 native-host-tests: $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS))
 	@status=0; for test in $^; do $$test || status=1; done; exit $$status
@@ -221,6 +221,10 @@ $(HOST_BUILD_DIR)/walk_sim_test: core/tests/walk_sim_test.cpp core/attack/write_
 $(HOST_BUILD_DIR)/walk_replay_test: core/tests/walk_replay_test.cpp core/race/walk_replay.hpp
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/walk_replay_test.cpp -o $@
+
+$(HOST_BUILD_DIR)/prewalk_canary_test: core/tests/prewalk_canary_test.cpp core/race/walk_replay.hpp core/attack/write_guard.hpp core/memory/payload_builder.cpp core/memory/payload_builder.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/prewalk_canary_test.cpp core/memory/payload_builder.cpp -o $@
 
 $(HOST_BUILD_DIR)/pregate_test: core/tests/pregate_test.cpp core/race/pregate.hpp
 	@mkdir -p $(HOST_BUILD_DIR)
